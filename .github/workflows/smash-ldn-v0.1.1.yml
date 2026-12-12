@@ -1,0 +1,118 @@
+name: Smash LDN v0.1.1 - firmware compatibility
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.variant }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, smash-only]
+    container:
+      image: ghcr.io/ethiquema/ryu_ldn_nx:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout exact original source and submodules
+        uses: actions/checkout@v4
+        with:
+          repository: AstralEmu/RyuLdnNX
+          ref: 4903c8b8fa00f9e021964f2551d8a41b86ff5da4
+          submodules: recursive
+          persist-credentials: false
+          path: upstream
+
+      - name: Stage source and apply variant
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          cp -a "$GITHUB_WORKSPACE/upstream" /tmp/smash-ldn
+          cd /tmp/smash-ldn
+          git config --global --add safe.directory '*'
+          test "$(git rev-parse HEAD)" = 4903c8b8fa00f9e021964f2551d8a41b86ff5da4
+          # Match the library commit embedded in Atmosphere 1.12.2.
+          LIBS_REV=75c688910baf76c0f5e62a3a7fe90bc0dc7f70a1
+          git -C sysmodule/Atmosphere-libs fetch --no-tags origin "$LIBS_REV"
+          git -C sysmodule/Atmosphere-libs checkout --detach "$LIBS_REV"
+          git -C sysmodule/Atmosphere-libs submodule update --init --recursive
+          test "$(git -C sysmodule/Atmosphere-libs rev-parse HEAD)" = "$LIBS_REV"
+          VERSION_HEADER=sysmodule/Atmosphere-libs/libvapours/include/vapours/ams/ams_api_version.h
+          grep -E '^#define ATMOSPHERE_(RELEASE|SUPPORTED_HOS)_VERSION_' "$VERSION_HEADER"
+          grep -Eq '^#define ATMOSPHERE_SUPPORTED_HOS_VERSION_MAJOR[[:space:]]+23[[:space:]]*$' "$VERSION_HEADER"
+          grep -Eq '^#define ATMOSPHERE_SUPPORTED_HOS_VERSION_MINOR[[:space:]]+5[[:space:]]*$' "$VERSION_HEADER"
+          grep -Eq '^#define ATMOSPHERE_SUPPORTED_HOS_VERSION_MICRO[[:space:]]+0[[:space:]]*$' "$VERSION_HEADER"
+          git submodule status --recursive
+          if [ "$VARIANT" = smash-only ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          ldn = Path('sysmodule/source/ldn/ldn_mitm_service.cpp')
+          old = '''    // We always want to intercept LDN calls from applications
+              LOG_INFO("LDN ShouldMitm called for pid=%lu, program_id=0x%016lx",
+                       client_info.process_id.value, client_info.program_id.value);
+              return true;'''
+          new = '''    // Smash LDN v0.1: intercept only Super Smash Bros. Ultimate.
+              LOG_INFO("LDN ShouldMitm called for pid=%lu, program_id=0x%016lx",
+                       client_info.process_id.value, client_info.program_id.value);
+              return client_info.program_id.value == 0x01006A800016E000ULL;'''
+          text = ldn.read_text()
+          assert text.count(old) == 1, 'Unexpected LDN source revision'
+          ldn.write_text(text.replace(old, new))
+          bsd = Path('sysmodule/source/bsd/bsd_mitm_service.cpp')
+          old = '    u64 program_id = client_info.program_id.value;\n'
+          new = old + '''
+              // Smash LDN v0.1: retain original BSD session handling for Smash only.
+              if (program_id != 0x01006A800016E000ULL) {
+                  return false;
+              }
+          '''
+          text = bsd.read_text()
+          assert text.count(old) == 1, 'Unexpected BSD source revision'
+          bsd.write_text(text.replace(old, new))
+          Path('config/ryu_ldn_nx/gamelist.txt').write_text('0x01006A800016E000\n')
+          PY
+          fi
+          git diff --stat
+          git diff --check
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          git diff > "$GITHUB_WORKSPACE/artifacts/source.patch"
+          { git rev-parse HEAD; git submodule status --recursive; } > "$GITHUB_WORKSPACE/artifacts/source-revisions.txt"
+
+      - name: Build pinned Atmosphere libraries, sysmodule and overlay
+        run: |
+          set -euo pipefail
+          export DEVKITPRO=/opt/devkitpro
+          export DEVKITARM=$DEVKITPRO/devkitARM
+          export DEVKITA64=$DEVKITPRO/devkitA64
+          export PATH=$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH
+          cd /tmp/smash-ldn
+          aarch64-none-elf-g++ --version
+          # Rebuild the library from the checked-out revision instead of
+          # linking potentially mismatched prebuilt libraries in the image.
+          make -C sysmodule/Atmosphere-libs/libstratosphere -j4 nx_release
+          make -C sysmodule -j4 all
+          make -C overlay -j4 all
+          make -C sysmodule dist
+          test -s ryu_ldn_nx-release.zip
+          unzip -t ryu_ldn_nx-release.zip
+          test -s output/atmosphere/contents/4200000000000010/exefs.nsp
+          test -s output/switch/.overlays/ryu_ldn_nx_overlay.ovl
+          cp ryu_ldn_nx-release.zip "$GITHUB_WORKSPACE/artifacts/"
+          cp sysmodule/ryu_ldn_nx.elf "$GITHUB_WORKSPACE/artifacts/"
+          cd "$GITHUB_WORKSPACE/artifacts"
+          sha256sum ryu_ldn_nx-release.zip > SHA256SUMS.txt
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: smash-ldn-v0.1.1-${{ matrix.variant }}
+          path: artifacts/
+          if-no-files-found: error

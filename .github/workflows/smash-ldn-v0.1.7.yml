@@ -1,4 +1,4 @@
-name: Smash LDN v0.1.6 - second BSD session and cleanup diagnostic
+name: Smash LDN v0.1.7 - socket ABI and cleanup diagnostic
 
 on:
   workflow_dispatch:
@@ -79,7 +79,7 @@ jobs:
           end = text.index('\n}\n', start)
           old = text[start:end]
           if variant == 'ldn-only':
-              new = '''    LOG_INFO("v0.1.6 LDN-only: bypassing BSD for pid=%lu", client_info.process_id.value);
+              new = '''    LOG_INFO("v0.1.7 LDN-only: bypassing BSD for pid=%lu", client_info.process_id.value);
               return false;'''
           else:
               new = '''    // Diagnostic: bypass the observed monitoring session and select only ordinal 2.
@@ -101,11 +101,11 @@ jobs:
                   if (intercept) {
                       std::scoped_lock abandoned_lock(g_abandoned_services_mutex);
                       if (!g_abandoned_forward_services.empty()) {
-                          LOG_WARN("v0.1.6: unresolved BSD resource retained; reboot before retrying");
+                          LOG_WARN("v0.1.7: unresolved BSD resource retained; reboot before retrying");
                           intercept = false;
                       }
                   }
-                  LOG_INFO("v0.1.6 second-session: pid=%lu, ordinal=%u, intercept=%d",
+                  LOG_INFO("v0.1.7 second-session: pid=%lu, ordinal=%u, intercept=%d",
                            pid, open_count, intercept);
                   return intercept;
               }'''
@@ -123,7 +123,7 @@ jobs:
           # Legacy handler checkpoints are retained; the diagnostic variant bypasses these handlers.
           for command in (0, 33):
               old = f'    Result rc = serviceMitmDispatchInOut(\n        m_forward_service.get(), {command}, forward_input, pid_out,'
-              new = (f'    LOG_INFO("v0.1.6 BSD registration: before forward cmd={command}, session=%u", m_session_id);\n'
+              new = (f'    LOG_INFO("v0.1.7 BSD registration: before forward cmd={command}, session=%u", m_session_id);\n'
                      '    ryu_ldn::debug::g_logger.flush();\n' + old)
               replace_once(bsd, old, new)
               label = 'RegisterClient' if command == 0 else 'RegisterClientShared'
@@ -164,10 +164,13 @@ jobs:
               {
                   std::scoped_lock lock(g_native_registration_mutex);
                   auto it = g_native_registration.find(handle);
-                  if (it == g_native_registration.end()) return;
-                  if (result == 0) it->second = true;
+                  if (it == g_native_registration.end()) {
+                      LOG_WARN("v0.1.7 registration reply for untracked forward handle=0x%x cmd=%u", handle, command);
+                      return;
+                  }
+                  if (result == 0 && (command == 0 || command == 33)) it->second = true;
               }
-              LOG_INFO("v0.1.6 native BSD registration reply: handle=0x%x cmd=%u result=0x%x", handle, command, result);
+              LOG_INFO("v0.1.7 native BSD registration reply: handle=0x%x cmd=%u result=0x%x", handle, command, result);
               ryu_ldn::debug::g_logger.flush();
           }''')
               replace_once(bsd, '    u32 object_id = fwd ? fwd->object_id : 0;',
@@ -186,13 +189,138 @@ jobs:
                   '        }\n'
                   '    }\n'
                   '    if (m_registered) {\n'
-                  '        LOG_INFO("v0.1.6 BSD cleanup: registration confirmed, normal release session=%u", m_session_id);\n'
+                  '        LOG_INFO("v0.1.7 BSD cleanup: registration confirmed, normal release session=%u", m_session_id);\n'
                   '        ryu_ldn::debug::g_logger.flush();\n'
                   '    }\n'
                   '    LOG_INFO("[BSD#%u] DESTRUCTOR: pid=%lu, fwd_srv=%p (handle=0x%x), commands=%u, registered=%d",')
               # Keep unknown sessions quarantined until reboot: do not clear them during LDN disconnect.
               replace_once(bsd, '    g_abandoned_forward_services.clear();\n\n    LOG_INFO("BSD CleanupAbandonedServices: cleanup complete");',
-                  '    LOG_WARN("v0.1.6: unknown BSD registration; retaining service until reboot");')
+                  '    LOG_WARN("v0.1.7: unknown BSD registration; retaining service until reboot");')
+          # Correct the ABI for the six distinct BSD operations observed on hardware.
+          # Scope: startup sockets; no changes to relay transport or TCP proxy implementation.
+          if variant == 'second-session':
+              iface = 'sysmodule/source/bsd/interfaces/ibsd_mitm_service.hpp'
+              hdr = 'sysmodule/source/bsd/bsd_mitm_service.hpp'
+              types = 'sysmodule/source/bsd/bsd_types.hpp'
+              replace_once(types, 'NonBlock = 0x0004,', 'NonBlock = 0x0800,')
+
+              def edit_method(path, name, transform):
+                  t = Path(path).read_text()
+                  a = t.index('Result BsdMitmService::' + name + '(')
+                  b = t.index('\n}', a) + 2
+                  old = t[a:b]
+                  new = transform(old)
+                  assert new != old, name
+                  replace_once(path, old, new)
+
+              def edit_interface(name, old, new):
+                  t = Path(iface).read_text()
+                  a = t.index('Result, ' + name + ',')
+                  b = t.index('    /* Cmd ', a)
+                  part = t[a:b]
+                  assert old in part, name
+                  part2 = part.replace(old, new)
+                  replace_once(iface, part, part2)
+
+              def edit_header(name, old, new):
+                  t = Path(hdr).read_text()
+                  a = t.index('Result ' + name + '(')
+                  b = t.index(';', a)
+                  part = t[a:b]
+                  assert old in part, name
+                  replace_once(hdr, part, part.replace(old, new))
+
+              # Native wire order is return value first, errno second.
+              for name, val in [('Socket', 'out_fd'), ('Fcntl', 'out_result'), ('Accept', 'out_fd')]:
+                  edit_interface(name, 'ams::sf::Out<s32> out_errno, ams::sf::Out<s32> ' + val,
+                                 'ams::sf::Out<s32> ' + val + ', ams::sf::Out<s32> out_errno')
+                  edit_interface(name, '(out_errno, ' + val + ',', '(' + val + ', out_errno,')
+                  edit_header(name, 'sf::Out<s32> out_errno, sf::Out<s32> ' + val,
+                              'sf::Out<s32> ' + val + ', sf::Out<s32> out_errno')
+
+              edit_method(bsd, 'Socket', lambda t: t.replace('sf::Out<s32> out_errno, sf::Out<s32> out_fd', 'sf::Out<s32> out_fd, sf::Out<s32> out_errno').replace('s32 errno_val;\n        s32 fd;', 's32 fd;\n        s32 errno_val;'))
+
+              # Bind, Listen and SetSockOpt also return a two-word status.
+              for name in ('Bind', 'Listen', 'SetSockOpt'):
+                  edit_interface(name, '(ams::sf::Out<s32> out_errno,', '(ams::sf::Out<s32> out_result, ams::sf::Out<s32> out_errno,')
+                  edit_interface(name, '(out_errno, fd,', '(out_result, out_errno, fd,')
+                  edit_header(name, 'sf::Out<s32> out_errno,', 'sf::Out<s32> out_result, sf::Out<s32> out_errno,')
+
+              def status_method(t):
+                  t = t.replace('sf::Out<s32> out_errno,', 'sf::Out<s32> out_result, sf::Out<s32> out_errno,', 1)
+                  t = t.replace('    m_command_count++;', '''    auto set_bsd_status = [&](s32 err) {
+                  out_result.SetValue(err == 0 ? 0 : -1);
+                  out_errno.SetValue(err);
+              };
+              m_command_count++;''', 1)
+                  # Rewrite proxy-only status setters, leaving the lambda itself intact.
+                  before, after = t.split('    m_command_count++;', 1)
+                  t = before + '    m_command_count++;' + after.replace('out_errno.SetValue(', 'set_bsd_status(')
+                  t = t.replace('s32 errno_out = 0;', 'struct { s32 ret; s32 err; } native_out = {};')
+                  t = t.replace(', errno_out', ', native_out')
+                  t = t.replace('set_bsd_status(errno_out);', 'out_result.SetValue(native_out.ret);\n    out_errno.SetValue(native_out.err);')
+                  return t
+
+              def bind_method(t):
+                  t = status_method(t)
+                  t = t.replace('s32 real_errno = 0;', 'struct { s32 ret; s32 err; } real_out = {};')
+                  t = t.replace(', real_errno,', ', real_out,').replace('real_errno != 0', 'real_out.ret < 0')
+                  t = t.replace('real_rc.GetValue(), real_errno', 'real_rc.GetValue(), real_out.err')
+                  t = t.replace('                            if (R_FAILED(real_rc)', '                            LOG_INFO("v0.1.7 Bind native: rc=0x%x ret=%d errno=%d", real_rc.GetValue(), real_out.ret, real_out.err);\n                            if (R_FAILED(real_rc)')
+                  return t
+
+              edit_method(bsd, 'Bind', bind_method)
+              def listen_method(t):
+                  t = status_method(t)
+                  a = t.index('    auto set_bsd_status = ')
+                  b = t.index('    m_command_count++;', a)
+                  t = t[:a] + t[b:]
+                  return t.replace('    R_RETURN(rc);', '    LOG_INFO("v0.1.7 Listen native: rc=0x%x ret=%d errno=%d", rc.GetValue(), native_out.ret, native_out.err);\n    R_RETURN(rc);')
+              edit_method(bsd, 'Listen', listen_method)
+              edit_method(bsd, 'SetSockOpt', status_method)
+
+              def fcntl_method(t):
+                  start = t.index('    m_command_count++;')
+                  t = t[:start].replace('sf::Out<s32> out_errno, sf::Out<s32> out_result', 'sf::Out<s32> out_result, sf::Out<s32> out_errno') + '''    m_command_count++;
+              constexpr s32 kNxNonBlock = 0x800;
+              constexpr s32 kGetFlags = 3;
+              constexpr s32 kSetFlags = 4;
+              struct { s32 fd; s32 cmd; s32 arg; } in = { fd, cmd, arg };
+              struct { s32 ret; s32 err; } native_out = {};
+              // Listen/Accept still use the real socket in this diagnostic build.
+              // Keep its flags in sync rather than only changing the virtual socket.
+              Result rc = serviceMitmDispatchInOut(m_forward_service.get(), 20, in, native_out);
+              if (R_FAILED(rc)) R_RETURN(rc);
+              auto* proxy = ProxySocketManager::GetInstance().GetProxySocket(fd);
+              if (proxy != nullptr && native_out.ret >= 0) {
+                  if (cmd == kSetFlags) {
+                      proxy->SetNonBlocking((arg & kNxNonBlock) != 0);
+                  } else if (cmd == kGetFlags) {
+                      proxy->SetNonBlocking((native_out.ret & kNxNonBlock) != 0);
+                  }
+              }
+              out_result.SetValue(native_out.ret);
+              out_errno.SetValue(native_out.err);
+              LOG_INFO("v0.1.7 Fcntl fd=%d cmd=%d arg=0x%x ret=%d errno=%d proxy_nonblocking=%d",
+                       fd, cmd, arg, native_out.ret, native_out.err, proxy ? proxy->IsNonBlocking() : -1);
+              R_SUCCEED();
+          }'''
+                  return t
+              edit_method(bsd, 'Fcntl', fcntl_method)
+
+              # Accept's native reply additionally includes the address length.
+              edit_interface('Accept', 'ams::sf::Out<s32> out_errno,', 'ams::sf::Out<s32> out_errno, ams::sf::Out<u32> out_addrlen,')
+              edit_interface('Accept', '(out_fd, out_errno, fd,', '(out_fd, out_errno, out_addrlen, fd,')
+              edit_header('Accept', 'sf::Out<s32> out_errno,', 'sf::Out<s32> out_errno, sf::Out<u32> out_addrlen,')
+              def accept_method(t):
+                  t = t.replace('sf::Out<s32> out_errno, sf::Out<s32> out_fd,', 'sf::Out<s32> out_fd, sf::Out<s32> out_errno, sf::Out<u32> out_addrlen,')
+                  t = t.replace('s32 errno_val;\n        s32 new_fd;', 's32 new_fd;\n        s32 errno_val;\n        u32 addrlen;')
+                  t = t.replace('    out_errno.SetValue(out.errno_val);', '    out_addrlen.SetValue(out.addrlen);\n    out_errno.SetValue(out.errno_val);')
+                  t = t.replace('    LOG_INFO("[BSD#%u] Accept ENTRY:', '    if (m_command_count <= 16 || m_command_count % 256 == 0) LOG_INFO("[BSD#%u] Accept ENTRY:')
+                  t = t.replace('    R_RETURN(rc);', '    if (m_command_count <= 16 || m_command_count % 256 == 0) LOG_INFO("v0.1.7 Accept native: rc=0x%x ret=%d errno=%d len=%u", rc.GetValue(), out.new_fd, out.errno_val, out.addrlen);\n    R_RETURN(rc);')
+                  return t
+              edit_method(bsd, 'Accept', accept_method)
+
           # Capture the low-level reason a session was closed, even if no typed handler ran.
           # These declarations are weak so other binaries using the library need no hook.
           hipc = 'sysmodule/Atmosphere-libs/libstratosphere/source/sf/hipc/sf_hipc_server_session_manager.cpp'
@@ -212,36 +340,45 @@ jobs:
                   'extern "C" void smash_ldn_trace_ipc_failure(unsigned int, unsigned int) __attribute__((weak));\n'
                   'extern "C" void smash_ldn_note_bsd_registration(unsigned int, unsigned int, unsigned int) __attribute__((weak));\n')
               replace_once(hipc,
+                  '        /* Dispatch forwards. */',
+                  '''        // Capture the command before the kernel overwrites the TLS request.
+                  u32 registration_command = 0xffffffffu;
+                  const auto saved = hipcParseRequest(const_cast<void *>(m_saved_message.GetPointer()));
+                  const auto req_base = m_saved_message.GetAddress();
+                  const auto req_data = reinterpret_cast<uintptr_t>(saved.data.data_words);
+                  const auto req_size = static_cast<size_t>(saved.meta.num_data_words) * sizeof(u32);
+                  const auto forward_handle = util::GetReference(m_forward_service)->session;
+                  if (saved.meta.send_pid && saved.meta.num_copy_handles > 0 &&
+                      req_data >= req_base && req_data <= req_base + TlsMessageBufferSize &&
+                      req_size <= req_base + TlsMessageBufferSize - req_data) {
+                      const auto req_hdr = req_base + util::AlignUp(req_data - req_base, 0x10);
+                      if (req_hdr + sizeof(::CmifInHeader) <= req_data + req_size) {
+                          const auto *in = reinterpret_cast<const ::CmifInHeader *>(req_hdr);
+                          if (in->magic == CMIF_IN_HEADER_MAGIC && (in->command_id == 0 || in->command_id == 33)) {
+                              registration_command = in->command_id;
+                          }
+                      }
+                  }
+                  /* Dispatch forwards. */''')
+              replace_once(hipc,
                   '            const auto response = hipcParseResponse(message_buffer);\n',
                   '''            const auto response = hipcParseResponse(message_buffer);
-                      // The request and response are distinct buffers here. Only inspect ordinary
-                      // non-domain PID-bearing registration requests, and validate both headers.
-                      if (smash_ldn_note_bsd_registration && ctx.request.meta.send_pid &&
-                          util::GetReference(m_forward_service)->object_id == 0) {
-                          const auto saved = hipcParseRequest(const_cast<void *>(m_saved_message.GetPointer()));
-                          const auto req_base = m_saved_message.GetAddress();
-                          const auto rsp_base = reinterpret_cast<uintptr_t>(message_buffer);
-                          const auto req_data = reinterpret_cast<uintptr_t>(saved.data.data_words);
-                          const auto rsp_data = reinterpret_cast<uintptr_t>(response.data_words);
-                          const auto req_size = static_cast<size_t>(saved.meta.num_data_words) * sizeof(u32);
-                          const auto rsp_size = static_cast<size_t>(response.num_data_words) * sizeof(u32);
-                          if (req_data >= req_base && req_data <= req_base + TlsMessageBufferSize &&
-                              req_size <= req_base + TlsMessageBufferSize - req_data &&
-                              rsp_data >= rsp_base && rsp_data <= rsp_base + TlsMessageBufferSize &&
-                              rsp_size <= rsp_base + TlsMessageBufferSize - rsp_data) {
-                              const auto req_hdr = req_base + util::AlignUp(req_data - req_base, 0x10);
-                              const auto rsp_hdr = rsp_base + util::AlignUp(rsp_data - rsp_base, 0x10);
-                              if (req_hdr + sizeof(::CmifInHeader) <= req_data + req_size &&
-                                  rsp_hdr + sizeof(::CmifOutHeader) <= rsp_data + rsp_size) {
-                                  const auto *in = reinterpret_cast<const ::CmifInHeader *>(req_hdr);
-                                  const auto *out = reinterpret_cast<const ::CmifOutHeader *>(rsp_hdr);
-                                  if (in->magic == CMIF_IN_HEADER_MAGIC && out->magic == CMIF_OUT_HEADER_MAGIC &&
-                                      (in->command_id == 0 || in->command_id == 33)) {
-                                      smash_ldn_note_bsd_registration(util::GetReference(m_forward_service)->session,
-                                          in->command_id, static_cast<u32>(out->result));
+                      if (smash_ldn_note_bsd_registration && saved.meta.send_pid && saved.meta.num_copy_handles > 0) {
+                          const auto base = reinterpret_cast<uintptr_t>(message_buffer);
+                          const auto data = reinterpret_cast<uintptr_t>(response.data_words);
+                          const auto size = static_cast<size_t>(response.num_data_words) * sizeof(u32);
+                          u32 registration_result = 0xffffffffu;
+                          if (data >= base && data <= base + TlsMessageBufferSize &&
+                              size <= base + TlsMessageBufferSize - data) {
+                              const auto hdr = base + util::AlignUp(data - base, 0x10);
+                              if (hdr + sizeof(::CmifOutHeader) <= data + size) {
+                                  const auto *out = reinterpret_cast<const ::CmifOutHeader *>(hdr);
+                                  if (registration_command != 0xffffffffu && out->magic == CMIF_OUT_HEADER_MAGIC) {
+                                      registration_result = static_cast<u32>(out->result);
                                   }
                               }
                           }
+                          smash_ldn_note_bsd_registration(forward_handle, registration_command, registration_result);
                       }
           ''')
           cmif = 'sysmodule/Atmosphere-libs/libstratosphere/source/sf/cmif/sf_cmif_service_dispatch.cpp'
@@ -259,26 +396,26 @@ jobs:
           replace_once(main, '#include "debug/log.hpp"\n',
               '#include "debug/log.hpp"\n\n'
               'extern "C" void smash_ldn_trace_ipc_failure(unsigned int result, unsigned int type) {\n'
-              '    LOG_ERROR("v0.1.6 IPC dispatch failure: rc=0x%x hipc_type=%u", result, type);\n'
+              '    LOG_ERROR("v0.1.7 IPC dispatch failure: rc=0x%x hipc_type=%u", result, type);\n'
               '    ryu_ldn::debug::g_logger.flush();\n'
               '}\n'
               'extern "C" void smash_ldn_trace_cmif(unsigned int id, unsigned int size, unsigned int pid, unsigned int handles, unsigned int custom) {\n'
-              '    LOG_INFO("v0.1.6 MITM request: cmd=%u raw=%u send_pid=%u copy_handles=%u custom_handler=%u", id, size, pid, handles, custom);\n'
+              '    LOG_INFO("v0.1.7 MITM request: cmd=%u raw=%u send_pid=%u copy_handles=%u custom_handler=%u", id, size, pid, handles, custom);\n'
               '    ryu_ldn::debug::g_logger.flush();\n'
               '}\n')
           # Acknowledge boundaries distinguish accepting a session from receiving commands.
           main = 'sysmodule/source/main.cpp'
           replace_once(main, '                server->AcknowledgeMitmSession(std::addressof(fsrv), std::addressof(client_info));',
-              '                LOG_INFO("v0.1.6 accept: before acknowledge port=%d", port_index);\n'
+              '                LOG_INFO("v0.1.7 accept: before acknowledge port=%d", port_index);\n'
               '                server->AcknowledgeMitmSession(std::addressof(fsrv), std::addressof(client_info));\n'
-              '                LOG_INFO("v0.1.6 accept: after acknowledge port=%d", port_index);')
+              '                LOG_INFO("v0.1.7 accept: after acknowledge port=%d", port_index);')
           replace_once(main, '        ryu_ldn::ipc::InitializeConfig();',
               '        ryu_ldn::ipc::InitializeConfig();\n'
-              f'        LOG_INFO("Smash LDN v0.1.6 variant: {variant}");')
+              f'        LOG_INFO("Smash LDN v0.1.7 variant: {variant}");')
           # Avoid the hundreds of identical GetState log entries in the previous test.
           comm = 'sysmodule/source/ldn/ldn_icommunication.cpp'
           replace_once(comm, '    LOG_INFO("GetState() called, returning state=%u (%s)",\n             static_cast<u32>(current_state), LdnStateMachine::StateToString(current_state));',
-              '    // v0.1.6: avoid logging every state poll; state transitions are logged separately.')
+              '    // v0.1.7: avoid logging every state poll; state transitions are logged separately.')
           Path('config/ryu_ldn_nx/gamelist.txt').write_text('0x01006A800016E000\n')
           PY
           printf 'Variant: %s\n' "$VARIANT"
@@ -297,7 +434,7 @@ jobs:
           export DEVKITARM=$DEVKITPRO/devkitARM
           export DEVKITA64=$DEVKITPRO/devkitA64
           export PATH=$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH
-          echo "SMASH-LDN v0.1.6: fetching libnx"
+          echo "SMASH-LDN v0.1.7: fetching libnx"
           LIBNX_REV=b156b4774fb2df7b93402169509266da7547fc4c
           git init /tmp/smash-libnx
           git -C /tmp/smash-libnx remote add origin https://github.com/switchbrew/libnx.git
@@ -315,7 +452,7 @@ jobs:
           export DEVKITARM=$DEVKITPRO/devkitARM
           export DEVKITA64=$DEVKITPRO/devkitA64
           export PATH=$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH
-          echo "SMASH-LDN v0.1.6: compiling libnx"
+          echo "SMASH-LDN v0.1.7: compiling libnx"
           make -C /tmp/smash-libnx -j4
           if [ "$(id -u)" = 0 ]; then
             make -C /tmp/smash-libnx install
@@ -342,11 +479,11 @@ jobs:
           export PATH=$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH
           cd /tmp/smash-ldn
           aarch64-none-elf-g++ --version
-          echo "SMASH-LDN v0.1.6: compiling Atmosphere libraries"
+          echo "SMASH-LDN v0.1.7: compiling Atmosphere libraries"
           make -C sysmodule/Atmosphere-libs/libstratosphere -j4 nx_release
-          echo "SMASH-LDN v0.1.6: compiling sysmodule"
+          echo "SMASH-LDN v0.1.7: compiling sysmodule"
           make -C sysmodule -j4 all
-          echo "SMASH-LDN v0.1.6: compiling overlay"
+          echo "SMASH-LDN v0.1.7: compiling overlay"
           make -C overlay -j4 all
           make -C sysmodule dist
           test -s ryu_ldn_nx-release.zip
@@ -361,7 +498,7 @@ jobs:
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
-          name: smash-ldn-v0.1.6-${{ matrix.variant }}
+          name: smash-ldn-v0.1.7-${{ matrix.variant }}
           path: artifacts/
           if-no-files-found: error
 
@@ -373,7 +510,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/diagnostics"
-          printf 'Workflow: Smash LDN v0.1.6\nVariant: %s\nStatus: %s\n' "$VARIANT" "$BUILD_STATUS" > "$GITHUB_WORKSPACE/diagnostics/status.txt"
+          printf 'Workflow: Smash LDN v0.1.7\nVariant: %s\nStatus: %s\n' "$VARIANT" "$BUILD_STATUS" > "$GITHUB_WORKSPACE/diagnostics/status.txt"
           for f in source-revisions.txt source.patch atmosphere-ipc.patch libnx-sha256.txt; do
             if [ -f "$GITHUB_WORKSPACE/artifacts/$f" ]; then
               cp "$GITHUB_WORKSPACE/artifacts/$f" "$GITHUB_WORKSPACE/diagnostics/"
@@ -385,6 +522,6 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: smash-ldn-v0.1.6-diagnostics-${{ matrix.variant }}
+          name: smash-ldn-v0.1.7-diagnostics-${{ matrix.variant }}
           path: diagnostics/
           if-no-files-found: error

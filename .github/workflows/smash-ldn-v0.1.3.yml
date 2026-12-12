@@ -1,0 +1,186 @@
+name: Smash LDN v0.1.3 - complete build and diagnostics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.variant }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, smash-only]
+    container:
+      image: ghcr.io/ethiquema/ryu_ldn_nx@sha256:b94c0ac28e99385a10e17911b9251bdc3d59acbc256e5956b00942e3dfa1a870
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout exact original source and submodules
+        uses: actions/checkout@v4
+        with:
+          repository: AstralEmu/RyuLdnNX
+          ref: 4903c8b8fa00f9e021964f2551d8a41b86ff5da4
+          submodules: recursive
+          persist-credentials: false
+          path: upstream
+
+      - name: Stage source and apply variant
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          cp -a "$GITHUB_WORKSPACE/upstream" /tmp/smash-ldn
+          cd /tmp/smash-ldn
+          git config --global --add safe.directory '*'
+          test "$(git rev-parse HEAD)" = 4903c8b8fa00f9e021964f2551d8a41b86ff5da4
+          # Match the library commit embedded in Atmosphere 1.12.2.
+          LIBS_REV=75c688910baf76c0f5e62a3a7fe90bc0dc7f70a1
+          git -C sysmodule/Atmosphere-libs fetch --no-tags origin "$LIBS_REV"
+          git -C sysmodule/Atmosphere-libs checkout --detach "$LIBS_REV"
+          git -C sysmodule/Atmosphere-libs submodule update --init --recursive
+          test "$(git -C sysmodule/Atmosphere-libs rev-parse HEAD)" = "$LIBS_REV"
+          VERSION_HEADER=sysmodule/Atmosphere-libs/libvapours/include/vapours/ams/ams_api_version.h
+          grep -E '^#define ATMOSPHERE_(RELEASE|SUPPORTED_HOS)_VERSION_' "$VERSION_HEADER"
+          grep -Eq '^#define ATMOSPHERE_SUPPORTED_HOS_VERSION_MAJOR[[:space:]]+23[[:space:]]*$' "$VERSION_HEADER"
+          grep -Eq '^#define ATMOSPHERE_SUPPORTED_HOS_VERSION_MINOR[[:space:]]+5[[:space:]]*$' "$VERSION_HEADER"
+          grep -Eq '^#define ATMOSPHERE_SUPPORTED_HOS_VERSION_MICRO[[:space:]]+0[[:space:]]*$' "$VERSION_HEADER"
+          git submodule status --recursive
+          if [ "$VARIANT" = smash-only ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          ldn = Path('sysmodule/source/ldn/ldn_mitm_service.cpp')
+          old = '''    // We always want to intercept LDN calls from applications
+              LOG_INFO("LDN ShouldMitm called for pid=%lu, program_id=0x%016lx",
+                       client_info.process_id.value, client_info.program_id.value);
+              return true;'''
+          new = '''    // Smash LDN v0.1: intercept only Super Smash Bros. Ultimate.
+              LOG_INFO("LDN ShouldMitm called for pid=%lu, program_id=0x%016lx",
+                       client_info.process_id.value, client_info.program_id.value);
+              return client_info.program_id.value == 0x01006A800016E000ULL;'''
+          text = ldn.read_text()
+          assert text.count(old) == 1, 'Unexpected LDN source revision'
+          ldn.write_text(text.replace(old, new))
+          bsd = Path('sysmodule/source/bsd/bsd_mitm_service.cpp')
+          old = '    u64 program_id = client_info.program_id.value;\n'
+          new = old + '''
+              // Smash LDN v0.1: retain original BSD session handling for Smash only.
+              if (program_id != 0x01006A800016E000ULL) {
+                  return false;
+              }
+          '''
+          text = bsd.read_text()
+          assert text.count(old) == 1, 'Unexpected BSD source revision'
+          bsd.write_text(text.replace(old, new))
+          Path('config/ryu_ldn_nx/gamelist.txt').write_text('0x01006A800016E000\n')
+          PY
+          fi
+          git diff --stat
+          git diff --check
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          git diff > "$GITHUB_WORKSPACE/artifacts/source.patch"
+          { git rev-parse HEAD; git submodule status --recursive; } > "$GITHUB_WORKSPACE/artifacts/source-revisions.txt"
+
+      - name: Fetch pinned libnx source
+        run: |
+          set -euo pipefail
+          export DEVKITPRO=/opt/devkitpro
+          export DEVKITARM=$DEVKITPRO/devkitARM
+          export DEVKITA64=$DEVKITPRO/devkitA64
+          export PATH=$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH
+          echo "SMASH-LDN v0.1.3: fetching libnx"
+          LIBNX_REV=b156b4774fb2df7b93402169509266da7547fc4c
+          git init /tmp/smash-libnx
+          git -C /tmp/smash-libnx remote add origin https://github.com/switchbrew/libnx.git
+          git -C /tmp/smash-libnx fetch --depth 1 origin "$LIBNX_REV"
+          git -C /tmp/smash-libnx checkout --detach FETCH_HEAD
+          git -C /tmp/smash-libnx submodule update --init --recursive
+          test "$(git -C /tmp/smash-libnx rev-parse HEAD)" = "$LIBNX_REV"
+          echo "libnx source checkout complete"
+          printf 'libnx %s\n' "$LIBNX_REV" >> "$GITHUB_WORKSPACE/artifacts/source-revisions.txt"
+
+      - name: Compile and install pinned libnx
+        run: |
+          set -euo pipefail
+          export DEVKITPRO=/opt/devkitpro
+          export DEVKITARM=$DEVKITPRO/devkitARM
+          export DEVKITA64=$DEVKITPRO/devkitA64
+          export PATH=$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH
+          echo "SMASH-LDN v0.1.3: compiling libnx"
+          make -C /tmp/smash-libnx -j4
+          if [ "$(id -u)" = 0 ]; then
+            make -C /tmp/smash-libnx install
+          else
+            sudo --preserve-env=DEVKITPRO,DEVKITARM,DEVKITA64,PATH make -C /tmp/smash-libnx install
+          fi
+          cmp /tmp/smash-libnx/nx/include/switch/services/fs.h "$DEVKITPRO/libnx/include/switch/services/fs.h"
+          cmp /tmp/smash-libnx/nx/lib/libnx.a "$DEVKITPRO/libnx/lib/libnx.a"
+          FS_HEADER="$DEVKITPRO/libnx/include/switch/services/fs.h"
+          grep -F 'FsStorageForBatchRead;' "$FS_HEADER"
+          aarch64-none-elf-nm --defined-only "$DEVKITPRO/libnx/lib/libnx.a" > /tmp/smash-libnx-symbols.txt
+          for suffix in Close Read Write Flush SetSize GetSize; do
+            grep -F "fsStorageForBatchRead${suffix}(" "$FS_HEADER"
+            grep -E "[[:space:]]T[[:space:]]fsStorageForBatchRead${suffix}$" /tmp/smash-libnx-symbols.txt
+          done
+          sha256sum "$DEVKITPRO/libnx/lib/libnx.a" > "$GITHUB_WORKSPACE/artifacts/libnx-sha256.txt"
+
+      - name: Build pinned Atmosphere libraries, sysmodule and overlay
+        run: |
+          set -euo pipefail
+          export DEVKITPRO=/opt/devkitpro
+          export DEVKITARM=$DEVKITPRO/devkitARM
+          export DEVKITA64=$DEVKITPRO/devkitA64
+          export PATH=$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH
+          cd /tmp/smash-ldn
+          aarch64-none-elf-g++ --version
+          echo "SMASH-LDN v0.1.3: compiling Atmosphere libraries"
+          make -C sysmodule/Atmosphere-libs/libstratosphere -j4 nx_release
+          echo "SMASH-LDN v0.1.3: compiling sysmodule"
+          make -C sysmodule -j4 all
+          echo "SMASH-LDN v0.1.3: compiling overlay"
+          make -C overlay -j4 all
+          make -C sysmodule dist
+          test -s ryu_ldn_nx-release.zip
+          unzip -t ryu_ldn_nx-release.zip
+          test -s output/atmosphere/contents/4200000000000010/exefs.nsp
+          test -s output/switch/.overlays/ryu_ldn_nx_overlay.ovl
+          cp ryu_ldn_nx-release.zip "$GITHUB_WORKSPACE/artifacts/"
+          cp sysmodule/ryu_ldn_nx.elf "$GITHUB_WORKSPACE/artifacts/"
+          cd "$GITHUB_WORKSPACE/artifacts"
+          sha256sum ryu_ldn_nx-release.zip > SHA256SUMS.txt
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: smash-ldn-v0.1.3-${{ matrix.variant }}
+          path: artifacts/
+          if-no-files-found: error
+
+      - name: Collect diagnostic status
+        if: ${{ always() }}
+        env:
+          VARIANT: ${{ matrix.variant }}
+          BUILD_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/diagnostics"
+          printf 'Workflow: Smash LDN v0.1.3\nVariant: %s\nStatus: %s\n' "$VARIANT" "$BUILD_STATUS" > "$GITHUB_WORKSPACE/diagnostics/status.txt"
+          for f in source-revisions.txt source.patch libnx-sha256.txt; do
+            if [ -f "$GITHUB_WORKSPACE/artifacts/$f" ]; then
+              cp "$GITHUB_WORKSPACE/artifacts/$f" "$GITHUB_WORKSPACE/diagnostics/"
+            fi
+          done
+          cat "$GITHUB_WORKSPACE/diagnostics/status.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload diagnostic status
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: smash-ldn-v0.1.3-diagnostics-${{ matrix.variant }}
+          path: diagnostics/
+          if-no-files-found: error

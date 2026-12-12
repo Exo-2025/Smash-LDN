@@ -1,4 +1,4 @@
-name: Smash LDN v0.1.3 - complete build and diagnostics
+name: Smash LDN v0.1.4 - BSD session experiment
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [baseline, smash-only]
+        variant: [ldn-only, first-session]
     container:
       image: ghcr.io/ethiquema/ryu_ldn_nx@sha256:b94c0ac28e99385a10e17911b9251bdc3d59acbc256e5956b00942e3dfa1a870
     defaults:
@@ -51,35 +51,93 @@ jobs:
           grep -Eq '^#define ATMOSPHERE_SUPPORTED_HOS_VERSION_MINOR[[:space:]]+5[[:space:]]*$' "$VERSION_HEADER"
           grep -Eq '^#define ATMOSPHERE_SUPPORTED_HOS_VERSION_MICRO[[:space:]]+0[[:space:]]*$' "$VERSION_HEADER"
           git submodule status --recursive
-          if [ "$VARIANT" = smash-only ]; then
-            python3 - <<'PY'
+          python3 - <<'PY'
           from pathlib import Path
-          ldn = Path('sysmodule/source/ldn/ldn_mitm_service.cpp')
-          old = '''    // We always want to intercept LDN calls from applications
-              LOG_INFO("LDN ShouldMitm called for pid=%lu, program_id=0x%016lx",
-                       client_info.process_id.value, client_info.program_id.value);
-              return true;'''
-          new = '''    // Smash LDN v0.1: intercept only Super Smash Bros. Ultimate.
-              LOG_INFO("LDN ShouldMitm called for pid=%lu, program_id=0x%016lx",
-                       client_info.process_id.value, client_info.program_id.value);
-              return client_info.program_id.value == 0x01006A800016E000ULL;'''
-          text = ldn.read_text()
-          assert text.count(old) == 1, 'Unexpected LDN source revision'
-          ldn.write_text(text.replace(old, new))
-          bsd = Path('sysmodule/source/bsd/bsd_mitm_service.cpp')
-          old = '    u64 program_id = client_info.program_id.value;\n'
-          new = old + '''
-              // Smash LDN v0.1: retain original BSD session handling for Smash only.
-              if (program_id != 0x01006A800016E000ULL) {
-                  return false;
-              }
-          '''
-          text = bsd.read_text()
-          assert text.count(old) == 1, 'Unexpected BSD source revision'
-          bsd.write_text(text.replace(old, new))
+          import os
+
+          variant = os.environ['VARIANT']
+          assert variant in ('ldn-only', 'first-session')
+
+          def replace_once(path, old, new):
+              p = Path(path)
+              text = p.read_text()
+              assert text.count(old) == 1, f'Unexpected source: {path}: {old[:100]}'
+              p.write_text(text.replace(old, new, 1))
+
+          ldn = 'sysmodule/source/ldn/ldn_mitm_service.cpp'
+          replace_once(ldn, '    return true;\n}', '    return client_info.program_id.value == 0x01006A800016E000ULL;\n}')
+          bsd = 'sysmodule/source/bsd/bsd_mitm_service.cpp'
+          replace_once(bsd, '    u64 program_id = client_info.program_id.value;\n',
+              '    u64 program_id = client_info.program_id.value;\n'
+              '    if (program_id != 0x01006A800016E000ULL) {\n'
+              '        return false;\n'
+              '    }\n')
+          # Session-open ordinal is independent of intercepted object lifetime.
+          # Only a single Smash process is supported in this diagnostic experiment.
+          text = Path(bsd).read_text()
+          start = text.index('    // Track session count and decide whether to intercept\n')
+          end = text.index('\n}\n', start)
+          old = text[start:end]
+          if variant == 'ldn-only':
+              new = '''    LOG_INFO("v0.1.4 LDN-only: bypassing BSD for pid=%lu", client_info.process_id.value);
+              return false;'''
+          else:
+              new = '''    // Experimental: the first BSD session may be the primary socket service.
+              // Leave later sessions (including the possible monitoring session) native.
+              // Keep the ordinal independent of destruction of individual service objects.
+              {
+                  std::scoped_lock lock(g_mitm_pids_mutex);
+                  static u64 last_pid = 0;
+                  static u32 open_count = 0;
+                  const u64 pid = client_info.process_id.value;
+                  if (pid != last_pid) {
+                      last_pid = pid;
+                      open_count = 0;
+                  }
+                  if (open_count < 2) {
+                      ++open_count;
+                  }
+                  const bool intercept = open_count == 1;
+                  LOG_INFO("v0.1.4 first-session: pid=%lu, ordinal=%u, intercept=%d",
+                           pid, open_count, intercept);
+                  return intercept;
+              }'''
+          replace_once(bsd, old, new)
+          # Old map and its destructor bookkeeping are no longer used by either variant.
+          text = Path(bsd).read_text()
+          start = text.index('/**\n * @brief Map of PIDs to session count for BSD MITM')
+          end = text.index('\n\n', text.index('static os::Mutex g_mitm_pids_mutex{false};', start))
+          replace_once(bsd, text[start:end], 'static os::Mutex g_mitm_pids_mutex{false};' if variant == 'first-session' else '// BSD interception disabled in the LDN-only control.')
+          text = Path(bsd).read_text()
+          start = text.index('    // Decrement the session count for this PID\n')
+          end = text.index('    ::Service* fwd =', start)
+          replace_once(bsd, text[start:end], '')
+          # Flush only at registration forwarding checkpoints, not on the packet hot path.
+          # Do not alter the IPC ABI or the forward dispatch itself in this experiment.
+          for command in (0, 33):
+              old = f'    Result rc = serviceMitmDispatchInOut(\n        m_forward_service.get(), {command}, forward_input, pid_out,'
+              new = (f'    LOG_INFO("v0.1.4 BSD registration: before forward cmd={command}, session=%u", m_session_id);\n'
+                     '    ryu_ldn::debug::g_logger.flush();\n' + old)
+              replace_once(bsd, old, new)
+              label = 'RegisterClient' if command == 0 else 'RegisterClientShared'
+              old = f'    LOG_INFO("[BSD#%u] {label}: forward returned rc=0x%x, pid_out=0x%lx",\n             m_session_id, rc.GetValue(), pid_out);'
+              replace_once(bsd, old, old + '\n    ryu_ldn::debug::g_logger.flush();')
+          # Acknowledge boundaries distinguish accepting a session from receiving commands.
+          main = 'sysmodule/source/main.cpp'
+          replace_once(main, '                server->AcknowledgeMitmSession(std::addressof(fsrv), std::addressof(client_info));',
+              '                LOG_INFO("v0.1.4 accept: before acknowledge port=%d", port_index);\n'
+              '                server->AcknowledgeMitmSession(std::addressof(fsrv), std::addressof(client_info));\n'
+              '                LOG_INFO("v0.1.4 accept: after acknowledge port=%d", port_index);')
+          replace_once(main, '        ryu_ldn::ipc::InitializeConfig();',
+              '        ryu_ldn::ipc::InitializeConfig();\n'
+              f'        LOG_INFO("Smash LDN v0.1.4 variant: {variant}");')
+          # Avoid the hundreds of identical GetState log entries in the previous test.
+          comm = 'sysmodule/source/ldn/ldn_icommunication.cpp'
+          replace_once(comm, '    LOG_INFO("GetState() called, returning state=%u (%s)",\n             static_cast<u32>(current_state), LdnStateMachine::StateToString(current_state));',
+              '    // v0.1.4: avoid logging every state poll; state transitions are logged separately.')
           Path('config/ryu_ldn_nx/gamelist.txt').write_text('0x01006A800016E000\n')
           PY
-          fi
+          printf 'Variant: %s\n' "$VARIANT"
           git diff --stat
           git diff --check
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
@@ -93,7 +151,7 @@ jobs:
           export DEVKITARM=$DEVKITPRO/devkitARM
           export DEVKITA64=$DEVKITPRO/devkitA64
           export PATH=$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH
-          echo "SMASH-LDN v0.1.3: fetching libnx"
+          echo "SMASH-LDN v0.1.4: fetching libnx"
           LIBNX_REV=b156b4774fb2df7b93402169509266da7547fc4c
           git init /tmp/smash-libnx
           git -C /tmp/smash-libnx remote add origin https://github.com/switchbrew/libnx.git
@@ -111,7 +169,7 @@ jobs:
           export DEVKITARM=$DEVKITPRO/devkitARM
           export DEVKITA64=$DEVKITPRO/devkitA64
           export PATH=$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH
-          echo "SMASH-LDN v0.1.3: compiling libnx"
+          echo "SMASH-LDN v0.1.4: compiling libnx"
           make -C /tmp/smash-libnx -j4
           if [ "$(id -u)" = 0 ]; then
             make -C /tmp/smash-libnx install
@@ -138,11 +196,11 @@ jobs:
           export PATH=$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH
           cd /tmp/smash-ldn
           aarch64-none-elf-g++ --version
-          echo "SMASH-LDN v0.1.3: compiling Atmosphere libraries"
+          echo "SMASH-LDN v0.1.4: compiling Atmosphere libraries"
           make -C sysmodule/Atmosphere-libs/libstratosphere -j4 nx_release
-          echo "SMASH-LDN v0.1.3: compiling sysmodule"
+          echo "SMASH-LDN v0.1.4: compiling sysmodule"
           make -C sysmodule -j4 all
-          echo "SMASH-LDN v0.1.3: compiling overlay"
+          echo "SMASH-LDN v0.1.4: compiling overlay"
           make -C overlay -j4 all
           make -C sysmodule dist
           test -s ryu_ldn_nx-release.zip
@@ -157,7 +215,7 @@ jobs:
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
-          name: smash-ldn-v0.1.3-${{ matrix.variant }}
+          name: smash-ldn-v0.1.4-${{ matrix.variant }}
           path: artifacts/
           if-no-files-found: error
 
@@ -169,7 +227,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/diagnostics"
-          printf 'Workflow: Smash LDN v0.1.3\nVariant: %s\nStatus: %s\n' "$VARIANT" "$BUILD_STATUS" > "$GITHUB_WORKSPACE/diagnostics/status.txt"
+          printf 'Workflow: Smash LDN v0.1.4\nVariant: %s\nStatus: %s\n' "$VARIANT" "$BUILD_STATUS" > "$GITHUB_WORKSPACE/diagnostics/status.txt"
           for f in source-revisions.txt source.patch libnx-sha256.txt; do
             if [ -f "$GITHUB_WORKSPACE/artifacts/$f" ]; then
               cp "$GITHUB_WORKSPACE/artifacts/$f" "$GITHUB_WORKSPACE/diagnostics/"
@@ -181,6 +239,6 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: smash-ldn-v0.1.3-diagnostics-${{ matrix.variant }}
+          name: smash-ldn-v0.1.4-diagnostics-${{ matrix.variant }}
           path: diagnostics/
           if-no-files-found: error

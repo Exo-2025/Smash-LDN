@@ -1,4 +1,4 @@
-name: Smash LDN v0.1.1 - firmware compatibility
+name: Smash LDN v0.1.2 - firmware and libnx compatibility
 
 on:
   workflow_dispatch:
@@ -16,7 +16,7 @@ jobs:
       matrix:
         variant: [baseline, smash-only]
     container:
-      image: ghcr.io/ethiquema/ryu_ldn_nx:latest
+      image: ghcr.io/ethiquema/ryu_ldn_nx@sha256:b94c0ac28e99385a10e17911b9251bdc3d59acbc256e5956b00942e3dfa1a870
     defaults:
       run:
         shell: bash
@@ -86,33 +86,11 @@ jobs:
           git diff > "$GITHUB_WORKSPACE/artifacts/source.patch"
           { git rev-parse HEAD; git submodule status --recursive; } > "$GITHUB_WORKSPACE/artifacts/source-revisions.txt"
 
-      - name: Build pinned Atmosphere libraries, sysmodule and overlay
+      - name: Build and install compatible libnx
         run: |
           set -euo pipefail
           export DEVKITPRO=/opt/devkitpro
           export DEVKITARM=$DEVKITPRO/devkitARM
           export DEVKITA64=$DEVKITPRO/devkitA64
           export PATH=$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH
-          cd /tmp/smash-ldn
-          aarch64-none-elf-g++ --version
-          # Rebuild the library from the checked-out revision instead of
-          # linking potentially mismatched prebuilt libraries in the image.
-          make -C sysmodule/Atmosphere-libs/libstratosphere -j4 nx_release
-          make -C sysmodule -j4 all
-          make -C overlay -j4 all
-          make -C sysmodule dist
-          test -s ryu_ldn_nx-release.zip
-          unzip -t ryu_ldn_nx-release.zip
-          test -s output/atmosphere/contents/4200000000000010/exefs.nsp
-          test -s output/switch/.overlays/ryu_ldn_nx_overlay.ovl
-          cp ryu_ldn_nx-release.zip "$GITHUB_WORKSPACE/artifacts/"
-          cp sysmodule/ryu_ldn_nx.elf "$GITHUB_WORKSPACE/artifacts/"
-          cd "$GITHUB_WORKSPACE/artifacts"
-          sha256sum ryu_ldn_nx-release.zip > SHA256SUMS.txt
-
-      - name: Upload build
-        uses: actions/upload-artifact@v4
-        with:
-          name: smash-ldn-v0.1.1-${{ matrix.variant }}
-          path: artifacts/
-          if-no-files-found: error
+          # Atmosphere 1.12.1+ needs StorageForBatchRead APIs, added

@@ -1,4 +1,4 @@
-name: Smash LDN v0.1.5 - BSD registration forwarding diagnostic
+name: Smash LDN v0.1.6 - second BSD session and cleanup diagnostic
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [ldn-only, registration-forward]
+        variant: [ldn-only, second-session]
     container:
       image: ghcr.io/ethiquema/ryu_ldn_nx@sha256:b94c0ac28e99385a10e17911b9251bdc3d59acbc256e5956b00942e3dfa1a870
     defaults:
@@ -56,7 +56,7 @@ jobs:
           import os
 
           variant = os.environ['VARIANT']
-          assert variant in ('ldn-only', 'registration-forward')
+          assert variant in ('ldn-only', 'second-session')
 
           def replace_once(path, old, new):
               p = Path(path)
@@ -79,11 +79,11 @@ jobs:
           end = text.index('\n}\n', start)
           old = text[start:end]
           if variant == 'ldn-only':
-              new = '''    LOG_INFO("v0.1.5 LDN-only: bypassing BSD for pid=%lu", client_info.process_id.value);
+              new = '''    LOG_INFO("v0.1.6 LDN-only: bypassing BSD for pid=%lu", client_info.process_id.value);
               return false;'''
           else:
-              new = '''    // Diagnostic: the first BSD session may be the primary socket service.
-              // Leave later sessions (including the possible monitoring session) native.
+              new = '''    // Diagnostic: bypass the observed monitoring session and select only ordinal 2.
+              // Leave every later session native.
               // Keep the ordinal independent of destruction of individual service objects.
               {
                   std::scoped_lock lock(g_mitm_pids_mutex);
@@ -94,11 +94,18 @@ jobs:
                       last_pid = pid;
                       open_count = 0;
                   }
-                  if (open_count < 2) {
+                  if (open_count < 3) {
                       ++open_count;
                   }
-                  const bool intercept = open_count == 1;
-                  LOG_INFO("v0.1.5 registration-forward: pid=%lu, ordinal=%u, intercept=%d",
+                  bool intercept = open_count == 2;
+                  if (intercept) {
+                      std::scoped_lock abandoned_lock(g_abandoned_services_mutex);
+                      if (!g_abandoned_forward_services.empty()) {
+                          LOG_WARN("v0.1.6: unresolved BSD resource retained; reboot before retrying");
+                          intercept = false;
+                      }
+                  }
+                  LOG_INFO("v0.1.6 second-session: pid=%lu, ordinal=%u, intercept=%d",
                            pid, open_count, intercept);
                   return intercept;
               }'''
@@ -107,7 +114,7 @@ jobs:
           text = Path(bsd).read_text()
           start = text.index('/**\n * @brief Map of PIDs to session count for BSD MITM')
           end = text.index('\n\n', text.index('static os::Mutex g_mitm_pids_mutex{false};', start))
-          replace_once(bsd, text[start:end], 'static os::Mutex g_mitm_pids_mutex{false};' if variant == 'registration-forward' else '// BSD interception disabled in the LDN-only control.')
+          replace_once(bsd, text[start:end], 'static os::Mutex g_mitm_pids_mutex{false};' if variant == 'second-session' else '// BSD interception disabled in the LDN-only control.')
           text = Path(bsd).read_text()
           start = text.index('    // Decrement the session count for this PID\n')
           end = text.index('    ::Service* fwd =', start)
@@ -116,7 +123,7 @@ jobs:
           # Legacy handler checkpoints are retained; the diagnostic variant bypasses these handlers.
           for command in (0, 33):
               old = f'    Result rc = serviceMitmDispatchInOut(\n        m_forward_service.get(), {command}, forward_input, pid_out,'
-              new = (f'    LOG_INFO("v0.1.5 BSD registration: before forward cmd={command}, session=%u", m_session_id);\n'
+              new = (f'    LOG_INFO("v0.1.6 BSD registration: before forward cmd={command}, session=%u", m_session_id);\n'
                      '    ryu_ldn::debug::g_logger.flush();\n' + old)
               replace_once(bsd, old, new)
               label = 'RegisterClient' if command == 0 else 'RegisterClientShared'
@@ -124,7 +131,7 @@ jobs:
               replace_once(bsd, old, old + '\n    ryu_ldn::debug::g_logger.flush();')
           # Let the pinned MITM framework forward registration requests without custom
           # command deserialization. Keep existing socket handlers for later tests.
-          if variant == 'registration-forward':
+          if variant == 'second-session':
               iface = 'sysmodule/source/bsd/interfaces/ibsd_mitm_service.hpp'
               text = Path(iface).read_text()
               start = text.index('    /* Cmd 0: RegisterClient')
@@ -141,10 +148,51 @@ jobs:
               end = text.index('\n', start)
               replace_once(iface, text[start:end], '        hos::Version_15_0_0)')
               # Removing cmd 33 leaves one extra newline; harmless outside the macro.
-              # The original m_registered flag cannot observe raw forwarded registration.
+              # Native registration is tracked by a separate reply hook below.
               replace_once(bsd, 'Session never registered - moving forward_service to abandoned list to prevent freeze',
-                           'Registration status unknown - retaining forward service for this diagnostic boot')
+                           'Registration status unknown - retaining forward service; reboot before retry')
 
+          # Observe the real native registration result before permitting normal teardown.
+          # Never infer registration from a successful transport alone.
+          if variant == 'second-session':
+              replace_once(bsd, 'static os::Mutex g_abandoned_services_mutex{false};',
+                  '''static os::Mutex g_abandoned_services_mutex{false};
+          static std::unordered_map<Handle, bool> g_native_registration;
+          static os::Mutex g_native_registration_mutex{false};
+
+          extern "C" void smash_ldn_note_bsd_registration(unsigned int handle, unsigned int command, unsigned int result) {
+              {
+                  std::scoped_lock lock(g_native_registration_mutex);
+                  auto it = g_native_registration.find(handle);
+                  if (it == g_native_registration.end()) return;
+                  if (result == 0) it->second = true;
+              }
+              LOG_INFO("v0.1.6 native BSD registration reply: handle=0x%x cmd=%u result=0x%x", handle, command, result);
+              ryu_ldn::debug::g_logger.flush();
+          }''')
+              replace_once(bsd, '    u32 object_id = fwd ? fwd->object_id : 0;',
+                  '    u32 object_id = fwd ? fwd->object_id : 0;\n'
+                  '    if (fwd) {\n'
+                  '        std::scoped_lock lock(g_native_registration_mutex);\n'
+                  '        g_native_registration[session_handle] = false;\n'
+                  '    }')
+              replace_once(bsd, '    LOG_INFO("[BSD#%u] DESTRUCTOR: pid=%lu, fwd_srv=%p (handle=0x%x), commands=%u, registered=%d",',
+                  '    {\n'
+                  '        std::scoped_lock lock(g_native_registration_mutex);\n'
+                  '        auto it = g_native_registration.find(session_handle);\n'
+                  '        if (it != g_native_registration.end()) {\n'
+                  '            m_registered = m_registered || it->second;\n'
+                  '            g_native_registration.erase(it);\n'
+                  '        }\n'
+                  '    }\n'
+                  '    if (m_registered) {\n'
+                  '        LOG_INFO("v0.1.6 BSD cleanup: registration confirmed, normal release session=%u", m_session_id);\n'
+                  '        ryu_ldn::debug::g_logger.flush();\n'
+                  '    }\n'
+                  '    LOG_INFO("[BSD#%u] DESTRUCTOR: pid=%lu, fwd_srv=%p (handle=0x%x), commands=%u, registered=%d",')
+              # Keep unknown sessions quarantined until reboot: do not clear them during LDN disconnect.
+              replace_once(bsd, '    g_abandoned_forward_services.clear();\n\n    LOG_INFO("BSD CleanupAbandonedServices: cleanup complete");',
+                  '    LOG_WARN("v0.1.6: unknown BSD registration; retaining service until reboot");')
           # Capture the low-level reason a session was closed, even if no typed handler ran.
           # These declarations are weak so other binaries using the library need no hook.
           hipc = 'sysmodule/Atmosphere-libs/libstratosphere/source/sf/hipc/sf_hipc_server_session_manager.cpp'
@@ -159,6 +207,43 @@ jobs:
               '                    smash_ldn_trace_ipc_failure(request_result.GetValue(), request_type);\n'
               '                }\n'
               '                R_TRY_CATCH(request_result) {')
+          if variant == 'second-session':
+              replace_once(hipc, 'extern "C" void smash_ldn_trace_ipc_failure(unsigned int, unsigned int) __attribute__((weak));\n',
+                  'extern "C" void smash_ldn_trace_ipc_failure(unsigned int, unsigned int) __attribute__((weak));\n'
+                  'extern "C" void smash_ldn_note_bsd_registration(unsigned int, unsigned int, unsigned int) __attribute__((weak));\n')
+              replace_once(hipc,
+                  '            const auto response = hipcParseResponse(message_buffer);\n',
+                  '''            const auto response = hipcParseResponse(message_buffer);
+                      // The request and response are distinct buffers here. Only inspect ordinary
+                      // non-domain PID-bearing registration requests, and validate both headers.
+                      if (smash_ldn_note_bsd_registration && ctx.request.meta.send_pid &&
+                          util::GetReference(m_forward_service)->object_id == 0) {
+                          const auto saved = hipcParseRequest(const_cast<void *>(m_saved_message.GetPointer()));
+                          const auto req_base = m_saved_message.GetAddress();
+                          const auto rsp_base = reinterpret_cast<uintptr_t>(message_buffer);
+                          const auto req_data = reinterpret_cast<uintptr_t>(saved.data.data_words);
+                          const auto rsp_data = reinterpret_cast<uintptr_t>(response.data_words);
+                          const auto req_size = static_cast<size_t>(saved.meta.num_data_words) * sizeof(u32);
+                          const auto rsp_size = static_cast<size_t>(response.num_data_words) * sizeof(u32);
+                          if (req_data >= req_base && req_data <= req_base + TlsMessageBufferSize &&
+                              req_size <= req_base + TlsMessageBufferSize - req_data &&
+                              rsp_data >= rsp_base && rsp_data <= rsp_base + TlsMessageBufferSize &&
+                              rsp_size <= rsp_base + TlsMessageBufferSize - rsp_data) {
+                              const auto req_hdr = req_base + util::AlignUp(req_data - req_base, 0x10);
+                              const auto rsp_hdr = rsp_base + util::AlignUp(rsp_data - rsp_base, 0x10);
+                              if (req_hdr + sizeof(::CmifInHeader) <= req_data + req_size &&
+                                  rsp_hdr + sizeof(::CmifOutHeader) <= rsp_data + rsp_size) {
+                                  const auto *in = reinterpret_cast<const ::CmifInHeader *>(req_hdr);
+                                  const auto *out = reinterpret_cast<const ::CmifOutHeader *>(rsp_hdr);
+                                  if (in->magic == CMIF_IN_HEADER_MAGIC && out->magic == CMIF_OUT_HEADER_MAGIC &&
+                                      (in->command_id == 0 || in->command_id == 33)) {
+                                      smash_ldn_note_bsd_registration(util::GetReference(m_forward_service)->session,
+                                          in->command_id, static_cast<u32>(out->result));
+                                  }
+                              }
+                          }
+                      }
+          ''')
           cmif = 'sysmodule/Atmosphere-libs/libstratosphere/source/sf/cmif/sf_cmif_service_dispatch.cpp'
           replace_once(cmif, '#include <stratosphere.hpp>\n',
               '#include <stratosphere.hpp>\n'
@@ -174,26 +259,26 @@ jobs:
           replace_once(main, '#include "debug/log.hpp"\n',
               '#include "debug/log.hpp"\n\n'
               'extern "C" void smash_ldn_trace_ipc_failure(unsigned int result, unsigned int type) {\n'
-              '    LOG_ERROR("v0.1.5 IPC dispatch failure: rc=0x%x hipc_type=%u", result, type);\n'
+              '    LOG_ERROR("v0.1.6 IPC dispatch failure: rc=0x%x hipc_type=%u", result, type);\n'
               '    ryu_ldn::debug::g_logger.flush();\n'
               '}\n'
               'extern "C" void smash_ldn_trace_cmif(unsigned int id, unsigned int size, unsigned int pid, unsigned int handles, unsigned int custom) {\n'
-              '    LOG_INFO("v0.1.5 MITM request: cmd=%u raw=%u send_pid=%u copy_handles=%u custom_handler=%u", id, size, pid, handles, custom);\n'
+              '    LOG_INFO("v0.1.6 MITM request: cmd=%u raw=%u send_pid=%u copy_handles=%u custom_handler=%u", id, size, pid, handles, custom);\n'
               '    ryu_ldn::debug::g_logger.flush();\n'
               '}\n')
           # Acknowledge boundaries distinguish accepting a session from receiving commands.
           main = 'sysmodule/source/main.cpp'
           replace_once(main, '                server->AcknowledgeMitmSession(std::addressof(fsrv), std::addressof(client_info));',
-              '                LOG_INFO("v0.1.5 accept: before acknowledge port=%d", port_index);\n'
+              '                LOG_INFO("v0.1.6 accept: before acknowledge port=%d", port_index);\n'
               '                server->AcknowledgeMitmSession(std::addressof(fsrv), std::addressof(client_info));\n'
-              '                LOG_INFO("v0.1.5 accept: after acknowledge port=%d", port_index);')
+              '                LOG_INFO("v0.1.6 accept: after acknowledge port=%d", port_index);')
           replace_once(main, '        ryu_ldn::ipc::InitializeConfig();',
               '        ryu_ldn::ipc::InitializeConfig();\n'
-              f'        LOG_INFO("Smash LDN v0.1.5 variant: {variant}");')
+              f'        LOG_INFO("Smash LDN v0.1.6 variant: {variant}");')
           # Avoid the hundreds of identical GetState log entries in the previous test.
           comm = 'sysmodule/source/ldn/ldn_icommunication.cpp'
           replace_once(comm, '    LOG_INFO("GetState() called, returning state=%u (%s)",\n             static_cast<u32>(current_state), LdnStateMachine::StateToString(current_state));',
-              '    // v0.1.5: avoid logging every state poll; state transitions are logged separately.')
+              '    // v0.1.6: avoid logging every state poll; state transitions are logged separately.')
           Path('config/ryu_ldn_nx/gamelist.txt').write_text('0x01006A800016E000\n')
           PY
           printf 'Variant: %s\n' "$VARIANT"
@@ -212,7 +297,7 @@ jobs:
           export DEVKITARM=$DEVKITPRO/devkitARM
           export DEVKITA64=$DEVKITPRO/devkitA64
           export PATH=$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH
-          echo "SMASH-LDN v0.1.5: fetching libnx"
+          echo "SMASH-LDN v0.1.6: fetching libnx"
           LIBNX_REV=b156b4774fb2df7b93402169509266da7547fc4c
           git init /tmp/smash-libnx
           git -C /tmp/smash-libnx remote add origin https://github.com/switchbrew/libnx.git
@@ -230,7 +315,7 @@ jobs:
           export DEVKITARM=$DEVKITPRO/devkitARM
           export DEVKITA64=$DEVKITPRO/devkitA64
           export PATH=$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH
-          echo "SMASH-LDN v0.1.5: compiling libnx"
+          echo "SMASH-LDN v0.1.6: compiling libnx"
           make -C /tmp/smash-libnx -j4
           if [ "$(id -u)" = 0 ]; then
             make -C /tmp/smash-libnx install
@@ -257,11 +342,11 @@ jobs:
           export PATH=$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH
           cd /tmp/smash-ldn
           aarch64-none-elf-g++ --version
-          echo "SMASH-LDN v0.1.5: compiling Atmosphere libraries"
+          echo "SMASH-LDN v0.1.6: compiling Atmosphere libraries"
           make -C sysmodule/Atmosphere-libs/libstratosphere -j4 nx_release
-          echo "SMASH-LDN v0.1.5: compiling sysmodule"
+          echo "SMASH-LDN v0.1.6: compiling sysmodule"
           make -C sysmodule -j4 all
-          echo "SMASH-LDN v0.1.5: compiling overlay"
+          echo "SMASH-LDN v0.1.6: compiling overlay"
           make -C overlay -j4 all
           make -C sysmodule dist
           test -s ryu_ldn_nx-release.zip
@@ -276,7 +361,7 @@ jobs:
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
-          name: smash-ldn-v0.1.5-${{ matrix.variant }}
+          name: smash-ldn-v0.1.6-${{ matrix.variant }}
           path: artifacts/
           if-no-files-found: error
 
@@ -288,7 +373,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/diagnostics"
-          printf 'Workflow: Smash LDN v0.1.5\nVariant: %s\nStatus: %s\n' "$VARIANT" "$BUILD_STATUS" > "$GITHUB_WORKSPACE/diagnostics/status.txt"
+          printf 'Workflow: Smash LDN v0.1.6\nVariant: %s\nStatus: %s\n' "$VARIANT" "$BUILD_STATUS" > "$GITHUB_WORKSPACE/diagnostics/status.txt"
           for f in source-revisions.txt source.patch atmosphere-ipc.patch libnx-sha256.txt; do
             if [ -f "$GITHUB_WORKSPACE/artifacts/$f" ]; then
               cp "$GITHUB_WORKSPACE/artifacts/$f" "$GITHUB_WORKSPACE/diagnostics/"
@@ -300,6 +385,6 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: smash-ldn-v0.1.5-diagnostics-${{ matrix.variant }}
+          name: smash-ldn-v0.1.6-diagnostics-${{ matrix.variant }}
           path: diagnostics/
           if-no-files-found: error

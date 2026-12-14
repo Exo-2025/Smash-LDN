@@ -1,0 +1,1346 @@
+name: Smash LDN v0.1.14 - tracked virtual TCP acceptance diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.variant }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [ldn-only, second-session]
+    container:
+      image: ghcr.io/ethiquema/ryu_ldn_nx@sha256:b94c0ac28e99385a10e17911b9251bdc3d59acbc256e5956b00942e3dfa1a870
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout exact original source and submodules
+        uses: actions/checkout@v4
+        with:
+          repository: AstralEmu/RyuLdnNX
+          ref: 4903c8b8fa00f9e021964f2551d8a41b86ff5da4
+          submodules: recursive
+          persist-credentials: false
+          path: upstream
+
+      - name: Stage source and apply variant
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          cp -a "$GITHUB_WORKSPACE/upstream" /tmp/smash-ldn
+          cd /tmp/smash-ldn
+          git config --global --add safe.directory '*'
+          test "$(git rev-parse HEAD)" = 4903c8b8fa00f9e021964f2551d8a41b86ff5da4
+          # Match the library commit embedded in Atmosphere 1.12.2.
+          LIBS_REV=75c688910baf76c0f5e62a3a7fe90bc0dc7f70a1
+          git -C sysmodule/Atmosphere-libs fetch --no-tags origin "$LIBS_REV"
+          git -C sysmodule/Atmosphere-libs checkout --detach "$LIBS_REV"
+          git -C sysmodule/Atmosphere-libs submodule update --init --recursive
+          test "$(git -C sysmodule/Atmosphere-libs rev-parse HEAD)" = "$LIBS_REV"
+          VERSION_HEADER=sysmodule/Atmosphere-libs/libvapours/include/vapours/ams/ams_api_version.h
+          grep -E '^#define ATMOSPHERE_(RELEASE|SUPPORTED_HOS)_VERSION_' "$VERSION_HEADER"
+          grep -Eq '^#define ATMOSPHERE_SUPPORTED_HOS_VERSION_MAJOR[[:space:]]+23[[:space:]]*$' "$VERSION_HEADER"
+          grep -Eq '^#define ATMOSPHERE_SUPPORTED_HOS_VERSION_MINOR[[:space:]]+5[[:space:]]*$' "$VERSION_HEADER"
+          grep -Eq '^#define ATMOSPHERE_SUPPORTED_HOS_VERSION_MICRO[[:space:]]+0[[:space:]]*$' "$VERSION_HEADER"
+          git submodule status --recursive
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+
+          variant = os.environ['VARIANT']
+          assert variant in ('ldn-only', 'second-session')
+
+          def replace_once(path, old, new):
+              p = Path(path)
+              text = p.read_text()
+              assert text.count(old) == 1, f'Unexpected source: {path}: {old[:100]}'
+              p.write_text(text.replace(old, new, 1))
+
+          ldn = 'sysmodule/source/ldn/ldn_mitm_service.cpp'
+          replace_once(ldn, '    return true;\n}', '    return client_info.program_id.value == 0x01006A800016E000ULL;\n}')
+          bsd = 'sysmodule/source/bsd/bsd_mitm_service.cpp'
+          replace_once(bsd, '    u64 program_id = client_info.program_id.value;\n',
+              '    u64 program_id = client_info.program_id.value;\n'
+              '    if (program_id != 0x01006A800016E000ULL) {\n'
+              '        return false;\n'
+              '    }\n')
+          # Session-open ordinal is independent of intercepted object lifetime.
+          # Only a single Smash process is supported in this diagnostic experiment.
+          text = Path(bsd).read_text()
+          start = text.index('    // Track session count and decide whether to intercept\n')
+          end = text.index('\n}\n', start)
+          old = text[start:end]
+          if variant == 'ldn-only':
+              new = '''    LOG_INFO("v0.1.14 LDN-only: bypassing BSD for pid=%lu", client_info.process_id.value);
+              return false;'''
+          else:
+              new = '''    // Diagnostic: bypass the observed monitoring session and select only ordinal 2.
+              // Leave every later session native.
+              // Keep the ordinal independent of destruction of individual service objects.
+              {
+                  std::scoped_lock lock(g_mitm_pids_mutex);
+                  static u64 last_pid = 0;
+                  static u32 open_count = 0;
+                  const u64 pid = client_info.process_id.value;
+                  if (pid != last_pid) {
+                      last_pid = pid;
+                      open_count = 0;
+                  }
+                  if (open_count < 3) {
+                      ++open_count;
+                  }
+                  bool intercept = open_count == 2;
+                  if (intercept) {
+                      std::scoped_lock abandoned_lock(g_abandoned_services_mutex);
+                      if (!g_abandoned_forward_services.empty()) {
+                          LOG_WARN("v0.1.14: unresolved BSD resource retained; reboot before retrying");
+                          intercept = false;
+                      }
+                  }
+                  LOG_INFO("v0.1.14 second-session: pid=%lu, ordinal=%u, intercept=%d",
+                           pid, open_count, intercept);
+                  return intercept;
+              }'''
+          replace_once(bsd, old, new)
+          # Old map and its destructor bookkeeping are no longer used by either variant.
+          text = Path(bsd).read_text()
+          start = text.index('/**\n * @brief Map of PIDs to session count for BSD MITM')
+          end = text.index('\n\n', text.index('static os::Mutex g_mitm_pids_mutex{false};', start))
+          replace_once(bsd, text[start:end], 'static os::Mutex g_mitm_pids_mutex{false};' if variant == 'second-session' else '// BSD interception disabled in the LDN-only control.')
+          text = Path(bsd).read_text()
+          start = text.index('    // Decrement the session count for this PID\n')
+          end = text.index('    ::Service* fwd =', start)
+          replace_once(bsd, text[start:end], '')
+          # Flush only at registration forwarding checkpoints, not on the packet hot path.
+          # Legacy handler checkpoints are retained; the diagnostic variant bypasses these handlers.
+          for command in (0, 33):
+              old = f'    Result rc = serviceMitmDispatchInOut(\n        m_forward_service.get(), {command}, forward_input, pid_out,'
+              new = (f'    LOG_INFO("v0.1.14 BSD registration: before forward cmd={command}, session=%u", m_session_id);\n'
+                     '    ryu_ldn::debug::g_logger.flush();\n' + old)
+              replace_once(bsd, old, new)
+              label = 'RegisterClient' if command == 0 else 'RegisterClientShared'
+              old = f'    LOG_INFO("[BSD#%u] {label}: forward returned rc=0x%x, pid_out=0x%lx",\n             m_session_id, rc.GetValue(), pid_out);'
+              replace_once(bsd, old, old + '\n    ryu_ldn::debug::g_logger.flush();')
+          # Let the pinned MITM framework forward registration requests without custom
+          # command deserialization. Keep existing socket handlers for later tests.
+          if variant == 'second-session':
+              iface = 'sysmodule/source/bsd/interfaces/ibsd_mitm_service.hpp'
+              text = Path(iface).read_text()
+              start = text.index('    /* Cmd 0: RegisterClient')
+              end = text.index('    /* Cmd 2: Socket', start)
+              replace_once(iface, text[start:end], '')
+              text = Path(iface).read_text()
+              start = text.index('    /* Cmd 33: RegisterClientShared')
+              end = text.index('\n\n// Define the MITM interface', start)
+              old = text[start:end]
+              replace_once(iface, old, '')
+              text = Path(iface).read_text()
+              # Cmd 32 is now the final entry of the multi-line macro.
+              start = text.index('        hos::Version_15_0_0)')
+              end = text.index('\n', start)
+              replace_once(iface, text[start:end], '        hos::Version_15_0_0)')
+              # Removing cmd 33 leaves one extra newline; harmless outside the macro.
+              # Native registration is tracked by a separate reply hook below.
+              replace_once(bsd, 'Session never registered - moving forward_service to abandoned list to prevent freeze',
+                           'Registration status unknown - retaining forward service; reboot before retry')
+
+          # Observe the real native registration result before permitting normal teardown.
+          # Never infer registration from a successful transport alone.
+          if variant == 'second-session':
+              replace_once(bsd, 'static os::Mutex g_abandoned_services_mutex{false};',
+                  '''static os::Mutex g_abandoned_services_mutex{false};
+          static std::unordered_map<const void*, bool> g_native_registration;
+          static os::Mutex g_native_registration_mutex{false};
+
+          extern "C" void smash_ldn_note_bsd_registration(const void* service, unsigned int handle, unsigned int command, unsigned int result, unsigned int object_id, unsigned int words, unsigned int offset, unsigned int plain_magic, unsigned int domain_magic, unsigned int valid) {
+              {
+                  std::scoped_lock lock(g_native_registration_mutex);
+                  auto it = g_native_registration.find(service);
+                  if (it == g_native_registration.end()) {
+                      LOG_WARN("v0.1.14 registration reply for untracked service=%p handle=0x%x cmd=%u", service, handle, command);
+                      return;
+                  }
+                  if (valid && result == 0 && (command == 0 || command == 33)) it->second = true;
+              }
+              LOG_INFO("v0.1.14 native BSD registration reply: service=%p handle=0x%x cmd=%u result=0x%x", service, handle, command, result);
+              LOG_INFO("v0.1.14 registration layout: object_id=%u words=%u offset=0x%x plain=0x%x domain=0x%x valid=%u",
+                       object_id, words, offset, plain_magic, domain_magic, valid);
+              ryu_ldn::debug::g_logger.flush();
+          }''')
+              replace_once(bsd, '    u32 object_id = fwd ? fwd->object_id : 0;',
+                  '    u32 object_id = fwd ? fwd->object_id : 0;\n'
+                  '    if (fwd) {\n'
+                  '        std::scoped_lock lock(g_native_registration_mutex);\n'
+                  '        g_native_registration[fwd] = false;\n'
+                  '    }')
+              replace_once(bsd, '    LOG_INFO("[BSD#%u] DESTRUCTOR: pid=%lu, fwd_srv=%p (handle=0x%x), commands=%u, registered=%d",',
+                  '    {\n'
+                  '        std::scoped_lock lock(g_native_registration_mutex);\n'
+                  '        auto it = g_native_registration.find(fwd);\n'
+                  '        if (it != g_native_registration.end()) {\n'
+                  '            m_registered = m_registered || it->second;\n'
+                  '            g_native_registration.erase(it);\n'
+                  '        }\n'
+                  '    }\n'
+                  '    if (m_registered) {\n'
+                  '        LOG_INFO("v0.1.14 BSD cleanup: registration confirmed, normal release session=%u", m_session_id);\n'
+                  '        ryu_ldn::debug::g_logger.flush();\n'
+                  '    }\n'
+                  '    LOG_INFO("[BSD#%u] DESTRUCTOR: pid=%lu, fwd_srv=%p (handle=0x%x), commands=%u, registered=%d",')
+              # Keep unknown sessions quarantined until reboot: do not clear them during LDN disconnect.
+              replace_once(bsd, '    g_abandoned_forward_services.clear();\n\n    LOG_INFO("BSD CleanupAbandonedServices: cleanup complete");',
+                  '    LOG_WARN("v0.1.14: unknown BSD registration; retaining service until reboot");')
+          # Correct the ABI for the six distinct BSD operations observed on hardware.
+          # Scope: startup sockets; no changes to relay transport or TCP proxy implementation.
+          if variant == 'second-session':
+              iface = 'sysmodule/source/bsd/interfaces/ibsd_mitm_service.hpp'
+              hdr = 'sysmodule/source/bsd/bsd_mitm_service.hpp'
+              types = 'sysmodule/source/bsd/bsd_types.hpp'
+              replace_once(types, 'NonBlock = 0x0004,', 'NonBlock = 0x0800,')
+
+              def edit_method(path, name, transform):
+                  t = Path(path).read_text()
+                  a = t.index('Result BsdMitmService::' + name + '(')
+                  b = t.index('\n}', a) + 2
+                  old = t[a:b]
+                  new = transform(old)
+                  assert new != old, name
+                  replace_once(path, old, new)
+
+              def edit_interface(name, old, new):
+                  t = Path(iface).read_text()
+                  a = t.index('Result, ' + name + ',')
+                  b = t.index('    /* Cmd ', a)
+                  part = t[a:b]
+                  assert old in part, name
+                  part2 = part.replace(old, new)
+                  replace_once(iface, part, part2)
+
+              def edit_header(name, old, new):
+                  t = Path(hdr).read_text()
+                  a = t.index('Result ' + name + '(')
+                  b = t.index(';', a)
+                  part = t[a:b]
+                  assert old in part, name
+                  replace_once(hdr, part, part.replace(old, new))
+
+              # Native wire order is return value first, errno second.
+              for name, val in [('Socket', 'out_fd'), ('Fcntl', 'out_result'), ('Accept', 'out_fd')]:
+                  edit_interface(name, 'ams::sf::Out<s32> out_errno, ams::sf::Out<s32> ' + val,
+                                 'ams::sf::Out<s32> ' + val + ', ams::sf::Out<s32> out_errno')
+                  edit_interface(name, '(out_errno, ' + val + ',', '(' + val + ', out_errno,')
+                  edit_header(name, 'sf::Out<s32> out_errno, sf::Out<s32> ' + val,
+                              'sf::Out<s32> ' + val + ', sf::Out<s32> out_errno')
+
+              edit_method(bsd, 'Socket', lambda t: t.replace('sf::Out<s32> out_errno, sf::Out<s32> out_fd', 'sf::Out<s32> out_fd, sf::Out<s32> out_errno').replace('s32 errno_val;\n        s32 fd;', 's32 fd;\n        s32 errno_val;'))
+
+              # Bind, Listen and SetSockOpt also return a two-word status.
+              for name in ('Bind', 'Listen', 'SetSockOpt'):
+                  edit_interface(name, '(ams::sf::Out<s32> out_errno,', '(ams::sf::Out<s32> out_result, ams::sf::Out<s32> out_errno,')
+                  edit_interface(name, '(out_errno, fd,', '(out_result, out_errno, fd,')
+                  edit_header(name, 'sf::Out<s32> out_errno,', 'sf::Out<s32> out_result, sf::Out<s32> out_errno,')
+
+              def status_method(t):
+                  t = t.replace('sf::Out<s32> out_errno,', 'sf::Out<s32> out_result, sf::Out<s32> out_errno,', 1)
+                  t = t.replace('    m_command_count++;', '''    auto set_bsd_status = [&](s32 err) {
+                  out_result.SetValue(err == 0 ? 0 : -1);
+                  out_errno.SetValue(err);
+              };
+              m_command_count++;''', 1)
+                  # Rewrite proxy-only status setters, leaving the lambda itself intact.
+                  before, after = t.split('    m_command_count++;', 1)
+                  t = before + '    m_command_count++;' + after.replace('out_errno.SetValue(', 'set_bsd_status(')
+                  t = t.replace('s32 errno_out = 0;', 'struct { s32 ret; s32 err; } native_out = {};')
+                  t = t.replace(', errno_out', ', native_out')
+                  t = t.replace('set_bsd_status(errno_out);', 'out_result.SetValue(native_out.ret);\n    out_errno.SetValue(native_out.err);')
+                  return t
+
+              def bind_method(t):
+                  t = status_method(t)
+                  t = t.replace('s32 real_errno = 0;', 'struct { s32 ret; s32 err; } real_out = {};')
+                  t = t.replace(', real_errno,', ', real_out,').replace('real_errno != 0', 'real_out.ret < 0')
+                  t = t.replace('real_rc.GetValue(), real_errno', 'real_rc.GetValue(), real_out.err')
+                  t = t.replace('                            if (R_FAILED(real_rc)', '                            LOG_INFO("v0.1.14 Bind native: rc=0x%x ret=%d errno=%d", real_rc.GetValue(), real_out.ret, real_out.err);\n                            if (R_FAILED(real_rc)')
+                  return t
+
+              edit_method(bsd, 'Bind', bind_method)
+              def listen_method(t):
+                  t = status_method(t)
+                  a = t.index('    auto set_bsd_status = ')
+                  b = t.index('    m_command_count++;', a)
+                  t = t[:a] + t[b:]
+                  return t.replace('    R_RETURN(rc);', '    LOG_INFO("v0.1.14 Listen native: rc=0x%x ret=%d errno=%d", rc.GetValue(), native_out.ret, native_out.err);\n    R_RETURN(rc);')
+              edit_method(bsd, 'Listen', listen_method)
+              edit_method(bsd, 'SetSockOpt', status_method)
+
+              def fcntl_method(t):
+                  start = t.index('    m_command_count++;')
+                  t = t[:start].replace('sf::Out<s32> out_errno, sf::Out<s32> out_result', 'sf::Out<s32> out_result, sf::Out<s32> out_errno') + '''    m_command_count++;
+              constexpr s32 kNxNonBlock = 0x800;
+              constexpr s32 kGetFlags = 3;
+              constexpr s32 kSetFlags = 4;
+              struct { s32 fd; s32 cmd; s32 arg; } in = { fd, cmd, arg };
+              struct { s32 ret; s32 err; } native_out = {};
+              // Listen/Accept still use the real socket in this diagnostic build.
+              // Keep its flags in sync rather than only changing the virtual socket.
+              Result rc = serviceMitmDispatchInOut(m_forward_service.get(), 20, in, native_out);
+              if (R_FAILED(rc)) R_RETURN(rc);
+              auto* proxy = ProxySocketManager::GetInstance().GetProxySocket(fd);
+              if (proxy != nullptr && native_out.ret >= 0) {
+                  if (cmd == kSetFlags) {
+                      proxy->SetNonBlocking((arg & kNxNonBlock) != 0);
+                  } else if (cmd == kGetFlags) {
+                      proxy->SetNonBlocking((native_out.ret & kNxNonBlock) != 0);
+                  }
+              }
+              out_result.SetValue(native_out.ret);
+              out_errno.SetValue(native_out.err);
+              LOG_INFO("v0.1.14 Fcntl fd=%d cmd=%d arg=0x%x ret=%d errno=%d proxy_nonblocking=%d",
+                       fd, cmd, arg, native_out.ret, native_out.err, proxy ? proxy->IsNonBlocking() : -1);
+              R_SUCCEED();
+          }'''
+                  return t
+              edit_method(bsd, 'Fcntl', fcntl_method)
+
+              # Accept's native reply additionally includes the address length.
+              edit_interface('Accept', 'ams::sf::Out<s32> out_errno,', 'ams::sf::Out<s32> out_errno, ams::sf::Out<u32> out_addrlen,')
+              edit_interface('Accept', '(out_fd, out_errno, fd,', '(out_fd, out_errno, out_addrlen, fd,')
+              edit_header('Accept', 'sf::Out<s32> out_errno,', 'sf::Out<s32> out_errno, sf::Out<u32> out_addrlen,')
+              def accept_method(t):
+                  t = t.replace('sf::Out<s32> out_errno, sf::Out<s32> out_fd,', 'sf::Out<s32> out_fd, sf::Out<s32> out_errno, sf::Out<u32> out_addrlen,')
+                  t = t.replace('s32 errno_val;\n        s32 new_fd;', 's32 new_fd;\n        s32 errno_val;\n        u32 addrlen;')
+                  t = t.replace('    out_errno.SetValue(out.errno_val);', '    out_addrlen.SetValue(out.addrlen);\n    out_errno.SetValue(out.errno_val);')
+                  t = t.replace('    LOG_INFO("[BSD#%u] Accept ENTRY:', '    if (m_command_count <= 16 || m_command_count % 256 == 0) LOG_INFO("[BSD#%u] Accept ENTRY:')
+                  t = t.replace('    R_RETURN(rc);', '    if (m_command_count <= 16 || m_command_count % 256 == 0) LOG_INFO("v0.1.14 Accept native: rc=0x%x ret=%d errno=%d len=%u", rc.GetValue(), out.new_fd, out.errno_val, out.addrlen);\n    R_RETURN(rc);')
+                  return t
+              edit_method(bsd, 'Accept', accept_method)
+
+              # Close returns ret + errno too. Release tracking lock before proxy teardown.
+              edit_interface('Close', '(ams::sf::Out<s32> out_errno,', '(ams::sf::Out<s32> out_result, ams::sf::Out<s32> out_errno,')
+              edit_interface('Close', '(out_errno, fd)', '(out_result, out_errno, fd)')
+              edit_header('Close', 'sf::Out<s32> out_errno,', 'sf::Out<s32> out_result, sf::Out<s32> out_errno,')
+              def close_method(t):
+                  start = t.index('    m_command_count++;')
+                  return t[:start].replace('sf::Out<s32> out_errno,', 'sf::Out<s32> out_result, sf::Out<s32> out_errno,') + '''    m_command_count++;
+              LOG_INFO("[BSD#%u] Close ENTRY: cmd_count=%u, fd=%d", m_session_id, m_command_count, fd);
+              struct { s32 ret; s32 err; } native_out = {};
+              Result rc = serviceMitmDispatchInOut(m_forward_service.get(), 26, fd, native_out);
+              if (R_FAILED(rc)) R_RETURN(rc);
+              if (native_out.ret == 0) {
+                  bool proxy = false;
+                  {
+                      std::scoped_lock lock(g_socket_info_mutex);
+                      auto it = g_socket_info.find(fd);
+                      if (it != g_socket_info.end() && it->second.session_id == m_session_id) {
+                          proxy = it->second.is_proxy;
+                          g_socket_info.erase(it);
+                      }
+                  }
+                  if (proxy) ProxySocketManager::GetInstance().CloseProxySocket(fd);
+              }
+              out_result.SetValue(native_out.ret);
+              out_errno.SetValue(native_out.err);
+              LOG_INFO("v0.1.14 Close native: fd=%d ret=%d errno=%d", fd, native_out.ret, native_out.err);
+              R_SUCCEED();
+          }'''
+              edit_method(bsd, 'Close', close_method)
+
+              # Mirror a successful native listen into the existing virtual listener.
+              # No virtual accept or handshake is enabled yet; native Accept remains the control.
+              def shadow_listener(t):
+                  anchor = '    R_RETURN(rc);'
+                  assert t.count(anchor) == 1
+                  return t.replace(anchor, '''    if (R_SUCCEEDED(rc) && native_out.ret == 0) {
+                  auto* proxy = ProxySocketManager::GetInstance().GetProxySocket(fd);
+                  if (proxy && proxy->GetType() == ryu_ldn::bsd::SocketType::Stream) {
+                      Result proxy_rc = proxy->Listen(backlog);
+                      LOG_INFO("v0.1.14 virtual listener: fd=%d rc=0x%x state=%u (native accept only)",
+                               fd, proxy_rc.GetValue(), static_cast<u32>(proxy->GetState()));
+                  }
+              }
+              R_RETURN(rc);''')
+              edit_method(bsd, 'Listen', shadow_listener)
+
+          # Capture the low-level reason a session was closed, even if no typed handler ran.
+          # These declarations are weak so other binaries using the library need no hook.
+          hipc = 'sysmodule/Atmosphere-libs/libstratosphere/source/sf/hipc/sf_hipc_server_session_manager.cpp'
+          replace_once(hipc, '#include <stratosphere.hpp>\n',
+              '#include <stratosphere.hpp>\n'
+              'extern "C" void smash_ldn_trace_ipc_failure(unsigned int, unsigned int) __attribute__((weak));\n')
+          replace_once(hipc,
+              '                R_TRY_CATCH(this->ProcessRequestImpl(session, message, message)) {',
+              '                const auto request_type = GetCmifCommandType(message);\n'
+              '                const Result request_result = this->ProcessRequestImpl(session, message, message);\n'
+              '                if (R_FAILED(request_result) && smash_ldn_trace_ipc_failure) {\n'
+              '                    smash_ldn_trace_ipc_failure(request_result.GetValue(), request_type);\n'
+              '                }\n'
+              '                R_TRY_CATCH(request_result) {')
+          if variant == 'second-session':
+              replace_once(hipc, 'extern "C" void smash_ldn_trace_ipc_failure(unsigned int, unsigned int) __attribute__((weak));\n',
+                  'extern "C" void smash_ldn_trace_ipc_failure(unsigned int, unsigned int) __attribute__((weak));\n'
+                  'extern "C" void smash_ldn_note_bsd_registration(const void*, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int) __attribute__((weak));\n')
+              session_hdr = 'sysmodule/Atmosphere-libs/libstratosphere/include/stratosphere/sf/hipc/sf_hipc_server_session_manager.hpp'
+              replace_once(session_hdr,
+                  'Result ForwardRequest(const cmif::ServiceDispatchContext &ctx) const;',
+                  'Result ForwardRequest(const cmif::ServiceDispatchContext &ctx, u32 command_id = 0xffffffffu) const;')
+              replace_once(hipc,
+                  'Result ServerSession::ForwardRequest(const cmif::ServiceDispatchContext &ctx) const {',
+                  'Result ServerSession::ForwardRequest(const cmif::ServiceDispatchContext &ctx, u32 command_id) const {')
+              replace_once(hipc,
+                  '        /* Dispatch forwards. */',
+                  '''        // Use the parsed CMIF command from the caller, not the saved buffer.
+                  const bool observe_registration = (command_id == 0 || command_id == 33) &&
+                      ctx.request.meta.send_pid && ctx.request.meta.num_copy_handles > 0;
+                  const auto* const registration_service = util::GetReference(m_forward_service).get();
+                  const auto registration_handle = registration_service->session;
+                  const u32 registration_object_id = registration_service->object_id;
+                  /* Dispatch forwards. */''')
+              replace_once(hipc,
+                  '            const auto response = hipcParseResponse(message_buffer);\n',
+                  '''            const auto response = hipcParseResponse(message_buffer);
+                      if (smash_ldn_note_bsd_registration && observe_registration) {
+                          // Snapshot the original reply before calling any logging hook (which can use IPC).
+                          alignas(16) u32 saved_reply[TlsMessageBufferSize / sizeof(u32)];
+                          std::memcpy(saved_reply, message_buffer, sizeof(saved_reply));
+                          const auto base = reinterpret_cast<uintptr_t>(message_buffer);
+                          const auto data = reinterpret_cast<uintptr_t>(response.data_words);
+                          const size_t size = static_cast<size_t>(response.num_data_words) * sizeof(u32);
+                          const u32 object_id = registration_object_id;
+                          u32 registration_result = 0xffffffffu;
+                          u32 offset = 0xffffffffu, plain_magic = 0, domain_magic = 0;
+                          bool valid = false;
+                          if (data >= base && data - base <= TlsMessageBufferSize &&
+                              size <= TlsMessageBufferSize - (data - base)) {
+                              // libnx aligns the data relative to the start of the IPC buffer.
+                              const size_t begin = static_cast<size_t>(data - base);
+                              const size_t aligned = (begin + 15) & ~size_t(15);
+                              const size_t end = begin + size;
+                              offset = static_cast<u32>(aligned);
+                              const auto *bytes = reinterpret_cast<const u8 *>(saved_reply);
+                              auto read_header = [&](size_t pos, ::CmifOutHeader &out) {
+                                  if (pos > end || sizeof(out) > end - pos) return false;
+                                  std::memcpy(&out, bytes + pos, sizeof(out));
+                                  return true;
+                              };
+                              ::CmifOutHeader plain{}, domain{};
+                              const bool plain_ok = read_header(aligned, plain);
+                              const bool domain_ok = read_header(aligned + sizeof(::CmifDomainOutHeader), domain);
+                              if (plain_ok) plain_magic = plain.magic;
+                              if (domain_ok) domain_magic = domain.magic;
+                              // Only accept the expected layout, not an arbitrary SFCO-looking word.
+                              const auto &out = object_id != 0 ? domain : plain;
+                              if ((object_id != 0 ? domain_ok : plain_ok) &&
+                                  out.magic == CMIF_OUT_HEADER_MAGIC && out.version <= 1) {
+                                  registration_result = static_cast<u32>(out.result);
+                                  valid = true;
+                              }
+                          }
+                          smash_ldn_note_bsd_registration(registration_service, registration_handle, command_id, registration_result, object_id, response.num_data_words, offset, plain_magic, domain_magic, valid);
+                          std::memcpy(message_buffer, saved_reply, sizeof(saved_reply));
+                      }
+          ''')
+          cmif = 'sysmodule/Atmosphere-libs/libstratosphere/source/sf/cmif/sf_cmif_service_dispatch.cpp'
+          replace_once(cmif, '#include <stratosphere.hpp>\n',
+              '#include <stratosphere.hpp>\n'
+              'extern "C" void smash_ldn_trace_cmif(unsigned int, unsigned int, unsigned int, unsigned int, unsigned int) __attribute__((weak));\n')
+          replace_once(cmif,
+              '        /* If we didn\'t find a handler, forward the request. */',
+              '        if ((cmd_id == 0 || cmd_id == 1 || cmd_id == 33) && smash_ldn_trace_cmif) {\n'
+              '            smash_ldn_trace_cmif(cmd_id, static_cast<u32>(in_message_raw_data.GetSize()),\n'
+              '                ctx.request.meta.send_pid, ctx.request.meta.num_copy_handles, cmd_handler != nullptr);\n'
+              '        }\n'
+              '        /* If we didn\'t find a handler, forward the request. */')
+          if variant == 'second-session':
+              replace_once(cmif,
+                  '        if (cmd_handler == nullptr) {\n            R_RETURN(ctx.session->ForwardRequest(ctx));\n        }',
+                  '        if (cmd_handler == nullptr) {\n            R_RETURN(ctx.session->ForwardRequest(ctx, cmd_id));\n        }')
+          main = 'sysmodule/source/main.cpp'
+          replace_once(main, '#include "debug/log.hpp"\n',
+              '#include "debug/log.hpp"\n\n'
+              'extern "C" void smash_ldn_trace_ipc_failure(unsigned int result, unsigned int type) {\n'
+              '    LOG_ERROR("v0.1.14 IPC dispatch failure: rc=0x%x hipc_type=%u", result, type);\n'
+              '    ryu_ldn::debug::g_logger.flush();\n'
+              '}\n'
+              'extern "C" void smash_ldn_trace_cmif(unsigned int id, unsigned int size, unsigned int pid, unsigned int handles, unsigned int custom) {\n'
+              '    LOG_INFO("v0.1.14 MITM request: cmd=%u raw=%u send_pid=%u copy_handles=%u custom_handler=%u", id, size, pid, handles, custom);\n'
+              '    ryu_ldn::debug::g_logger.flush();\n'
+              '}\n')
+          # Acknowledge boundaries distinguish accepting a session from receiving commands.
+          main = 'sysmodule/source/main.cpp'
+          replace_once(main, '                server->AcknowledgeMitmSession(std::addressof(fsrv), std::addressof(client_info));',
+              '                LOG_INFO("v0.1.14 accept: before acknowledge port=%d", port_index);\n'
+              '                server->AcknowledgeMitmSession(std::addressof(fsrv), std::addressof(client_info));\n'
+              '                LOG_INFO("v0.1.14 accept: after acknowledge port=%d", port_index);')
+          replace_once(main, '        ryu_ldn::ipc::InitializeConfig();',
+              '        ryu_ldn::ipc::InitializeConfig();\n'
+              f'        LOG_INFO("Smash LDN v0.1.14 variant: {variant}");')
+          # Avoid the hundreds of identical GetState log entries in the previous test.
+          comm = 'sysmodule/source/ldn/ldn_icommunication.cpp'
+          replace_once(comm, '    LOG_INFO("GetState() called, returning state=%u (%s)",\n             static_cast<u32>(current_state), LdnStateMachine::StateToString(current_state));',
+              '    // v0.1.14: avoid logging every state poll; state transitions are logged separately.')
+          if variant == 'second-session':
+              replace_once(comm, '        case ryu_ldn::protocol::PacketId::ProxyData: {\n',
+                  '''        case ryu_ldn::protocol::PacketId::ProxyConnect:
+                  case ryu_ldn::protocol::PacketId::ProxyConnectReply:
+                  case ryu_ldn::protocol::PacketId::ProxyDisconnect: {
+                      LOG_WARN("v0.1.14 TCP control packet id=%u size=%zu (diagnostic only; not routed)",
+                               static_cast<unsigned>(id), size);
+                      break;
+                  }
+                  case ryu_ldn::protocol::PacketId::ProxyData: {
+          ''')
+          # v0.1.14: correlate the registered interface object at the accept boundary.
+          # Atmosphere may clone the actual forward service during IPC dispatch.
+          if variant == 'second-session':
+              replace_once(bsd, 'static std::unordered_map<const void*, bool> g_native_registration;',
+                  'static std::unordered_map<const void*, bool> g_native_registration;\n'
+                  'static std::unordered_map<const void*, const void*> g_registration_owner;')
+              replace_once(bsd, 'extern "C" void smash_ldn_note_bsd_registration(const void* service, unsigned int handle, unsigned int command, unsigned int result, unsigned int object_id, unsigned int words, unsigned int offset, unsigned int plain_magic, unsigned int domain_magic, unsigned int valid) {',
+                  '''extern "C" void smash_ldn_bind_bsd_registration_owner(const void* owner, const void* forward) {
+              std::scoped_lock lock(g_native_registration_mutex);
+              if (owner && forward && g_native_registration.find(forward) != g_native_registration.end()) {
+                  g_registration_owner[owner] = forward;
+                  LOG_INFO("v0.1.14 BSD owner linked: owner=%p original_forward=%p", owner, forward);
+              }
+          }
+
+          extern "C" void smash_ldn_note_bsd_registration(const void* service, unsigned int handle, unsigned int command, unsigned int result, unsigned int object_id, unsigned int words, unsigned int offset, unsigned int plain_magic, unsigned int domain_magic, unsigned int valid) {''')
+              replace_once(bsd, '        auto it = g_native_registration.find(service);',
+                  '''        const auto owner = g_registration_owner.find(service);
+                  const auto it = owner == g_registration_owner.end() ? g_native_registration.end() :
+                                  g_native_registration.find(owner->second);''')
+              replace_once(bsd, 'registration reply for untracked service=%p handle=0x%x cmd=%u',
+                  'registration reply for untracked owner=%p handle=0x%x cmd=%u')
+              replace_once(bsd, 'native BSD registration reply: service=%p handle=0x%x cmd=%u result=0x%x',
+                  'native BSD registration reply: owner=%p handle=0x%x cmd=%u result=0x%x')
+              replace_once(bsd, '            m_registered = m_registered || it->second;',
+                  '''            // Require both the actual native CMIF reply and proof that the
+                      // original forward service successfully handled a native Socket.
+                      m_registered = m_registered || (it->second && m_native_socket_verified);
+                      LOG_INFO("v0.1.14 registration evidence: reply_ok=%d original_socket_ok=%d", it->second, m_native_socket_verified);''')
+              replace_once(bsd, '            g_native_registration.erase(it);\n        }',
+                  '''            g_native_registration.erase(it);
+                  }
+                  for (auto owner = g_registration_owner.begin(); owner != g_registration_owner.end();) {
+                      if (owner->second == fwd) owner = g_registration_owner.erase(owner);
+                      else ++owner;
+                  }''')
+              replace_once(hdr, '    bool m_registered = false;',
+                  '    bool m_registered = false;\n    bool m_native_socket_verified = false;')
+              # Socket() native fd=0 is valid and counts as positive evidence.
+              replace_once(bsd, '    // Track socket info for later Bind/Connect calls\n    if (R_SUCCEEDED(rc) && out.errno_val == 0 && out.fd >= 0) {',
+                  '    // Track socket info for later Bind/Connect calls\n    if (R_SUCCEEDED(rc) && out.errno_val == 0 && out.fd >= 0) {\n        m_native_socket_verified = true;')
+              replace_once(main, 'extern "C" void smash_ldn_trace_ipc_failure(unsigned int result, unsigned int type) {',
+                  'extern "C" void smash_ldn_bind_bsd_registration_owner(const void*, const void*);\n\n'
+                  'extern "C" void smash_ldn_trace_ipc_failure(unsigned int result, unsigned int type) {')
+              replace_once(main, '''                            // BSD MITM service (bsd:u)
+                                      rc = this->AcceptMitmImpl(
+                                          server,
+                                          sf::CreateSharedObjectEmplaced<
+                                              mitm::bsd::IBsdMitmService,
+                                              mitm::bsd::BsdMitmService>(decltype(fsrv)(fsrv), client_info),
+                                          fsrv);''',
+                  '''                            // Register the exact interface object used by CMIF dispatch, not a native Service clone.
+                                      auto owned = sf::CreateSharedObjectEmplaced<
+                                          mitm::bsd::IBsdMitmService,
+                                          mitm::bsd::BsdMitmService>(decltype(fsrv)(fsrv), client_info);
+                                      smash_ldn_bind_bsd_registration_owner(static_cast<sf::IServiceObject *>(owned.Get()), fsrv.get());
+                                      rc = this->AcceptMitmImpl(server, std::move(owned), fsrv);''')
+              replace_once(hipc, 'smash_ldn_note_bsd_registration(registration_service, registration_handle, command_id, registration_result, object_id, response.num_data_words, offset, plain_magic, domain_magic, valid);',
+                  'smash_ldn_note_bsd_registration(ctx.srv_obj, registration_handle, command_id, registration_result, object_id, response.num_data_words, offset, plain_magic, domain_magic, valid);')
+
+              # TCP safety groundwork. Do not enable the receive handshake until the relay
+              # response contract, accepted fd adoption and stream backpressure are tested.
+              ps = 'sysmodule/source/bsd/proxy_socket.cpp'
+              pm = 'sysmodule/source/bsd/proxy_socket_manager.cpp'
+              ph = 'sysmodule/source/bsd/proxy_socket.hpp'
+              # Retain unread TCP bytes across short reads; UDP remains datagram-based.
+              replace_once(ps, '        const ReceivedPacket& slot = m_rx_ring[m_rx_head];',
+                  '        ReceivedPacket& slot = m_rx_ring[m_rx_head];')
+              replace_once(ps, '''        if (!peek) {
+                      m_rx_head = (m_rx_head + 1) % PROXY_SOCKET_MAX_QUEUE_SIZE;
+                      m_rx_count--;
+                  }
+                  if (m_rx_count == 0) {''',
+                  '''        if (!peek) {
+                      if (m_protocol == ryu_ldn::bsd::ProtocolType::Tcp && copy_len < slot.len) {
+                          std::memmove(slot.data, slot.data + copy_len, slot.len - copy_len);
+                          slot.len = static_cast<uint16_t>(slot.len - copy_len);
+                      } else {
+                          m_rx_head = (m_rx_head + 1) % PROXY_SOCKET_MAX_QUEUE_SIZE;
+                          m_rx_count--;
+                      }
+                  }
+                  if (m_rx_count == 0) {''')
+              # Fail closed on TCP overflow instead of silently corrupting a byte stream.
+              # A later revision must implement real backpressure before gameplay.
+              replace_once(ph, '    size_t m_rx_count = 0;', '    bool m_rx_overflow = false;\n    size_t m_rx_count = 0;')
+              replace_once(ps, '''        if (m_rx_count == 0) {
+                      if (dontwait) {''',
+                  '''        if (m_rx_overflow) return -static_cast<s32>(Errno::ConnReset);
+                  if (m_rx_count == 0) {
+                      if (dontwait) {''')
+              replace_once(ps, '''        if (m_rx_count > 0) {
+                      return consume_front(buffer, len);''',
+                  '''        if (m_rx_overflow) return -static_cast<s32>(Errno::ConnReset);
+                  if (m_rx_count > 0) {
+                      return consume_front(buffer, len);''')
+              replace_once(ps, '''    // Drop oldest if ring is full (UDP behavior)
+              if (m_rx_count >= PROXY_SOCKET_MAX_QUEUE_SIZE) {''',
+                  '''    // Never silently truncate or discard TCP stream bytes. Until flow
+              // control is implemented, return ECONNRESET on the next receive.
+              if (m_protocol == ryu_ldn::bsd::ProtocolType::Tcp &&
+                  (m_rx_overflow || len > PROXY_SOCKET_MAX_PAYLOAD || m_rx_count >= PROXY_SOCKET_MAX_QUEUE_SIZE)) {
+                  m_rx_overflow = true;
+                  m_receive_event.Signal();
+                  return;
+              }
+              // Drop oldest if ring is full (UDP behavior)
+              if (m_rx_count >= PROXY_SOCKET_MAX_QUEUE_SIZE) {''')
+              # Reset queue state during close, and wake listener/connect waiters as well.
+              replace_once(ps, '''        m_rx_count = 0;
+              }
+
+              // For TCP, send ProxyDisconnect''',
+                  '''        m_rx_count = 0;
+                  m_rx_overflow = false;
+                  m_accept_queue.clear();
+              }
+              m_accept_event.Signal();
+              m_connect_event.Signal();
+
+              // For TCP, send ProxyDisconnect''')
+              # Close must not call SendProxyDisconnect while holding the manager mutex.
+              replace_once(pm, '''bool ProxySocketManager::CloseProxySocket(s32 fd) {
+              std::scoped_lock lock(m_mutex);''',
+                  '''bool ProxySocketManager::CloseProxySocket(s32 fd) {
+              std::unique_ptr<ProxySocket> detached;
+              {
+              std::scoped_lock lock(m_mutex);''')
+              replace_once(pm, '''        // Close the socket
+                  Result close_result = socket->Close();
+                  if (R_FAILED(close_result)) {
+                      // Log but continue cleanup - socket will be destroyed regardless
+                      AMS_UNUSED(close_result);
+                  }
+              }
+
+              // Remove from registry
+              m_sockets.erase(it);
+
+              return true;''',
+                  '''    }
+              detached = std::move(it->second);
+              m_sockets.erase(it);
+              }
+              if (detached) { Result rc = detached->Close(); AMS_UNUSED(rc); }
+              return true;''')
+              replace_once(pm, '''void ProxySocketManager::CloseAllProxySockets() {
+              std::scoped_lock lock(m_mutex);
+
+              // Close all sockets''',
+                  '''void ProxySocketManager::CloseAllProxySockets() {
+              decltype(m_sockets) detached;
+              {
+                  std::scoped_lock lock(m_mutex);
+                  detached.swap(m_sockets);
+                  m_port_pool.ReleaseAll();
+              }
+              // Close outside the registry lock.''')
+              replace_once(pm, '''    for (auto& [fd, socket] : m_sockets) {
+                  if (socket != nullptr) {
+                      Result close_result = socket->Close();
+                      if (R_FAILED(close_result)) {''',
+                  '''    for (auto& [fd, socket] : detached) {
+                  if (socket != nullptr) {
+                      Result close_result = socket->Close();
+                      if (R_FAILED(close_result)) {''')
+              replace_once(pm, '''    // Clear registry
+              m_sockets.clear();
+
+              // Release all ports
+              m_port_pool.ReleaseAll();
+          }''', '}' )
+              # Reset drops callbacks before releasing detached sockets, preventing reentry.
+              replace_once(pm, '''void ProxySocketManager::Reset() {
+              std::scoped_lock lock(m_mutex);
+
+              // Close all proxy sockets
+              for (auto& [fd, socket] : m_sockets) {
+                  if (socket != nullptr) {
+                      Result close_result = socket->Close();
+                      AMS_UNUSED(close_result);
+                  }
+              }
+              m_sockets.clear();''',
+                  '''void ProxySocketManager::Reset() {
+              decltype(m_sockets) detached;
+              {
+              std::scoped_lock lock(m_mutex);
+              detached.swap(m_sockets);''')
+              replace_once(pm, '''    m_proxy_disconnect_callback = nullptr;
+          }''',
+                  '''    m_proxy_disconnect_callback = nullptr;
+              }
+              for (auto& [fd, socket] : detached) {
+                  if (socket) { Result rc = socket->Close(); AMS_UNUSED(rc); }
+              }
+          }''')
+              # Make incoming TCP request queuing bounded and never call the manager from
+              # inside RouteConnectRequest (which holds the registry mutex).
+              replace_once(ph, '    void IncomingConnection(const ryu_ldn::protocol::ProxyConnectRequest& request);',
+                  '    bool IncomingConnection(const ryu_ldn::protocol::ProxyConnectRequest& request);')
+              replace_once(ps, '''void ProxySocket::IncomingConnection(const ryu_ldn::protocol::ProxyConnectRequest& request) {
+              // Only accept on listening sockets
+              if (m_state != ProxySocketState::Listening) {
+                  return;
+              }
+
+              std::scoped_lock lock(m_queue_mutex);''',
+                  '''bool ProxySocket::IncomingConnection(const ryu_ldn::protocol::ProxyConnectRequest& request) {
+              if (m_state != ProxySocketState::Listening || request.info.source_port == 0 ||
+                  request.info.dest_port == 0 || request.info.source_ipv4 == 0 || request.info.dest_ipv4 == 0 ||
+                  request.info.protocol != ryu_ldn::protocol::ProtocolType::Tcp) return false;
+              std::scoped_lock lock(m_queue_mutex);
+              // Each queued socket owns ~64 KiB of receive storage. Bound allocation.
+              if (m_accept_queue.size() >= 2) return false;
+              for (const auto& queued : m_accept_queue) {
+                  if (queued->GetRemoteAddr().GetAddr() == request.info.source_ipv4 &&
+                      queued->GetRemoteAddr().GetPort() == request.info.source_port) return true;
+              }''')
+              replace_once(ps, '    accepted->m_local_addr = m_local_addr;',
+                  '    accepted->m_local_addr = m_local_addr;\n'
+                  '    accepted->m_local_addr.sin_addr = request.info.dest_ipv4; // existing internal local-IP format')
+              replace_once(ps, '    // CRITICAL: Do NOT bswap32 the IP - must match Ryujinx/NetworkInfo format\n    accepted->m_remote_addr.sin_family',
+                  '    // Remote addresses are BSD sockaddr values in network byte order.\n    accepted->m_remote_addr.sin_family')
+              replace_once(ps, '    accepted->m_remote_addr.sin_addr = request.info.source_ipv4;  // NO bswap32 - Ryujinx format',
+                  '    accepted->m_remote_addr.sin_addr = __builtin_bswap32(request.info.source_ipv4); // BSD wire sockaddr')
+              # Replace the reply at enqueue with a deferred reply after accepted-fd adoption.
+              a = Path(ps).read_text(); start = a.index('    // Send ProxyConnectReply back to the peer via ProxySocketManager'); end = a.index('\n}',start)
+              replace_once(ps, a[start:end], '    // Reply must be sent only after a game fd is safely adopted.\n    return true;')
+              replace_once(pm, '        socket->IncomingConnection(request);\n        return true;',
+                  '        return socket->IncomingConnection(request);')
+              replace_once(pm, '''        uint32_t local_ip = local_addr.GetAddr();
+                  if (local_ip != 0 && local_ip != dest_ip) {''',
+                  '''        uint32_t local_ip = local_addr.sin_addr; // internal Ryujinx format
+                  if (local_ip != 0 && local_ip != dest_ip) {''')
+              # Keep inbound packet types diagnostic-only, but check exact payload shapes.
+              replace_once(comm, '''            LOG_WARN("v0.1.14 TCP control packet id=%u size=%zu (diagnostic only; not routed)",
+                               static_cast<unsigned>(id), size);''',
+                  '''            const size_t expected = id == ryu_ldn::protocol::PacketId::ProxyDisconnect ?
+                          sizeof(ryu_ldn::protocol::ProxyDisconnectMessage) :
+                          sizeof(ryu_ldn::protocol::ProxyConnectRequest);
+                      LOG_INFO("v0.1.14 TCP control packet id=%u size=%zu expected=%zu valid=%d (routing disabled)",
+                               static_cast<unsigned>(id), size, expected, size == expected);''')
+          if variant == "second-session":
+              exec(compile(
+                  'from pathlib import Path\n'
+                  '\n'
+                  'def replace_once(path, old, new):\n'
+                  '    p=Path(path); s=p.read_text(); assert s.count(old)==1,(path,old[:100],s.count(old)); p.write_text(s.replace(old,new,1))\n'
+                  '\n'
+                  "pm='sysmodule/source/bsd/proxy_socket_manager.cpp'\n"
+                  "ph='sysmodule/source/bsd/proxy_socket_manager.hpp'\n"
+                  "ps='sysmodule/source/bsd/proxy_socket.cpp'\n"
+                  "main='sysmodule/source/main.cpp'\n"
+                  "replace_once('sysmodule/source/bsd/proxy_socket.hpp', '#include <vector>', '#include <vector>\\n#include <unordered_map>')\n"
+                  "replace_once(ph,'    bool IsProxySocket(s32 fd) const;', '''    bool IsProxySocket(s32 fd) const;\n"
+                  '\n'
+                  '    // Non-blocking adoption into a reserved descriptor. No native BSD calls.\n'
+                  '    bool TryAdoptAcceptedSocket(s32 listener_fd, s32 new_fd, ryu_ldn::bsd::SockAddrIn* peer);\n'
+                  '    // Single-threaded synthetic-peer diagnostic, before service registration.\n'
+                  "    bool RunOfflineTcpSelfTest();''')\n"
+                  "replace_once(pm,'bool ProxySocketManager::IsProxySocket(s32 fd) const {', '''bool ProxySocketManager::TryAdoptAcceptedSocket(s32 listener_fd, s32 new_fd,\n"
+                  '                                                ryu_ldn::bsd::SockAddrIn* peer) {\n'
+                  '    std::scoped_lock lock(m_mutex);\n'
+                  '    auto it = m_sockets.find(listener_fd);\n'
+                  '    if (new_fd < 0 || it == m_sockets.end() || !it->second ||\n'
+                  '        m_sockets.find(new_fd) != m_sockets.end() || m_sockets.size() >= MAX_PROXY_SOCKETS ||\n'
+                  '        it->second->GetState() != ProxySocketState::Listening || !it->second->IsNonBlocking()) return false;\n'
+                  '    auto accepted = it->second->Accept(peer);\n'
+                  '    if (!accepted) return false;\n'
+                  '    m_sockets.emplace(new_fd, std::move(accepted));\n'
+                  '    return true;\n'
+                  '}\n'
+                  '\n'
+                  "bool ProxySocketManager::IsProxySocket(s32 fd) const {''')\n"
+                  "replace_once(pm,'''        if (local_addr.GetPort() != 0) {\n"
+                  '            m_port_pool.ReleasePort(local_addr.GetPort(), socket->GetProtocol());\n'
+                  "        }''','''        if (local_addr.GetPort() != 0) {\n"
+                  '            // Listener and accepted children share a local TCP port. Keep the\n'
+                  '            // reservation until the last registered socket using it closes.\n'
+                  '            bool shared = false;\n'
+                  '            for (const auto& [other_fd, other] : m_sockets) {\n'
+                  '                if (other_fd != fd && other && other->GetProtocol() == socket->GetProtocol() &&\n'
+                  '                    other->GetLocalAddr().GetPort() == local_addr.GetPort()) {\n'
+                  '                    shared = true;\n'
+                  '                    break;\n'
+                  '                }\n'
+                  '            }\n'
+                  '            if (!shared) m_port_pool.ReleasePort(local_addr.GetPort(), socket->GetProtocol());\n'
+                  "        }''')\n"
+                  "replace_once(pm,'''    // Find listening socket that matches the destination\n"
+                  '    uint32_t dest_ip = request.info.dest_ipv4;\n'
+                  "    uint16_t dest_port = request.info.dest_port;''','''    // Reject invalid/misdirected control packets before allocating a child.\n"
+                  '    uint32_t dest_ip = request.info.dest_ipv4;\n'
+                  '    uint16_t dest_port = request.info.dest_port;\n'
+                  '    if (m_local_ip == 0 || dest_ip != m_local_ip || dest_port == 0 ||\n'
+                  '        request.info.source_ipv4 == 0 || request.info.source_port == 0 ||\n'
+                  '        request.info.protocol != ryu_ldn::protocol::ProtocolType::Tcp) return false;\n'
+                  '    // A retransmission for an adopted child must not create another child.\n'
+                  '    for (const auto& [fd, socket] : m_sockets) {\n'
+                  '        if (socket && socket->GetProtocol() == ryu_ldn::bsd::ProtocolType::Tcp &&\n'
+                  '            socket->GetState() == ProxySocketState::Connected &&\n'
+                  '            socket->GetLocalAddr().sin_addr == dest_ip && socket->GetLocalAddr().GetPort() == dest_port &&\n'
+                  '            socket->GetRemoteAddr().GetAddr() == request.info.source_ipv4 &&\n'
+                  '            socket->GetRemoteAddr().GetPort() == request.info.source_port) return false;\n'
+                  "    }''')\n"
+                  "replace_once(pm,'''    // For broadcast/multicast packets, deliver to ALL matching sockets.''','''    // TCP is a four-tuple, not a UDP broadcast. Never send stream bytes to\n"
+                  '    // a listener or buffer unmatched TCP bytes in the UDP pending ring.\n'
+                  '    if (protocol == ryu_ldn::bsd::ProtocolType::Tcp) {\n'
+                  '        if (m_local_ip == 0 || dest_ip != m_local_ip || !data || data_len == 0) return false;\n'
+                  '        for (auto& [fd, socket] : m_sockets) {\n'
+                  '            if (!socket || socket->GetProtocol() != protocol ||\n'
+                  '                socket->GetState() != ProxySocketState::Connected) continue;\n'
+                  '            const auto& local = socket->GetLocalAddr();\n'
+                  '            const auto& remote = socket->GetRemoteAddr();\n'
+                  '            if ((local.sin_addr != 0 && local.sin_addr != dest_ip) || local.GetPort() != dest_port ||\n'
+                  '                remote.GetAddr() != source_ip || remote.GetPort() != source_port) continue;\n'
+                  '            ryu_ldn::bsd::SockAddrIn from{};\n'
+                  '            from.sin_len = sizeof(from);\n'
+                  '            from.sin_family = static_cast<uint8_t>(ryu_ldn::bsd::AddressFamily::Inet);\n'
+                  '            from.sin_addr = __builtin_bswap32(source_ip);\n'
+                  '            from.sin_port = __builtin_bswap16(source_port);\n'
+                  '            socket->IncomingData(data, data_len, from);\n'
+                  '            return true;\n'
+                  '        }\n'
+                  '        return false;\n'
+                  '    }\n'
+                  '\n'
+                  "    // For broadcast/multicast packets, deliver to ALL matching sockets.''')\n"
+                  "replace_once(ps,'''    // Each queued socket owns ~64 KiB of receive storage. Bound allocation.\n"
+                  '    if (m_accept_queue.size() >= 2) return false;\n'
+                  "    for (const auto& queued : m_accept_queue) {''','''    // Duplicate requests must not allocate another child even at capacity.\n"
+                  "    for (const auto& queued : m_accept_queue) {''')\n"
+                  "replace_once(ps,'''    // Create a new socket for the accepted connection\n"
+                  "    auto accepted = std::make_unique<ProxySocket>(m_type, m_protocol);''','''    // Each queued socket owns ~64 KiB of receive storage. Bound allocation.\n"
+                  '    if (m_accept_queue.size() >= 2) return false;\n'
+                  '    // Create a new socket for the accepted connection\n'
+                  "    auto accepted = std::make_unique<ProxySocket>(m_type, m_protocol);''')\n"
+                  "replace_once(ps,'uint32_t local_ip = m_local_addr.GetAddr();','uint32_t local_ip = m_local_addr.sin_addr; // internal LDN address format')\n"
+                  '# Add self-test in existing source file to avoid build-system changes.\n'
+                  "replace_once(pm,'// Port Management\\n// =============================================================================', '''// Port Management\n"
+                  '// =============================================================================\n'
+                  '\n'
+                  'bool ProxySocketManager::RunOfflineTcpSelfTest() {\n'
+                  '    // Called once, before MITM registration. These IDs are internal registry\n'
+                  '    // keys only, never passed to native BSD or returned to a game.\n'
+                  '    constexpr s32 listener_fd = 1000000, child_fd = 1000001;\n'
+                  '    constexpr uint32_t local_ip = 0x0A720001u, peer_ip = 0x0A720002u;\n'
+                  '    constexpr uint16_t local_port = 50001, peer_port = 50002;\n'
+                  '    constexpr auto tcp = ryu_ldn::bsd::ProtocolType::Tcp;\n'
+                  '    constexpr auto stream = ryu_ldn::bsd::SocketType::Stream;\n'
+                  '    unsigned passed = 0, total = 0;\n'
+                  '    auto check = [&](const char* name, bool ok) {\n'
+                  '        ++total;\n'
+                  '        if (ok) ++passed;\n'
+                  '        LOG_INFO("v0.1.14 TCP selftest: %s %s", name, ok ? "PASS" : "FAIL");\n'
+                  '        return ok;\n'
+                  '    };\n'
+                  '    if (!check("registry initially empty", GetActiveSocketCount() == 0)) return false;\n'
+                  '    SetLocalIp(local_ip);\n'
+                  '    const size_t free_ports = GetAvailablePortCount(tcp);\n'
+                  '    bool reserved = ReservePort(local_port, tcp);\n'
+                  '    auto* listener = CreateProxySocket(listener_fd, stream, tcp);\n'
+                  '    ryu_ldn::bsd::SockAddrIn local{};\n'
+                  '    local.sin_len = sizeof(local);\n'
+                  '    local.sin_family = static_cast<uint8_t>(ryu_ldn::bsd::AddressFamily::Inet);\n'
+                  '    local.sin_port = __builtin_bswap16(local_port);\n'
+                  "    local.sin_addr = 0; // match Smash's wildcard bind\n"
+                  '    bool listening = listener && R_SUCCEEDED(listener->Bind(local)) && R_SUCCEEDED(listener->Listen(2));\n'
+                  '    if (listener) listener->SetNonBlocking(true);\n'
+                  '    bool setup = check("listener setup", reserved && listening);\n'
+                  '    if (setup) {\n'
+                  '        ryu_ldn::protocol::ProxyConnectRequest request{};\n'
+                  '        request.info.source_ipv4 = peer_ip;\n'
+                  '        request.info.source_port = peer_port;\n'
+                  '        request.info.dest_ipv4 = local_ip;\n'
+                  '        request.info.dest_port = local_port;\n'
+                  '        request.info.protocol = ryu_ldn::protocol::ProtocolType::Tcp;\n'
+                  '        auto wrong = request;\n'
+                  '        wrong.info.dest_ipv4 = local_ip + 9;\n'
+                  '        check("wrong destination rejected", !RouteConnectRequest(wrong));\n'
+                  '        check("empty accept", !TryAdoptAcceptedSocket(listener_fd, child_fd, nullptr));\n'
+                  '        check("connect request queued", RouteConnectRequest(request));\n'
+                  '        check("duplicate request deduplicated", RouteConnectRequest(request));\n'
+                  '        check("descriptor collision rejected", !TryAdoptAcceptedSocket(listener_fd, listener_fd, nullptr));\n'
+                  '        ryu_ldn::bsd::SockAddrIn peer{};\n'
+                  '        bool adopted = TryAdoptAcceptedSocket(listener_fd, child_fd, &peer);\n'
+                  '        check("accepted socket adopted", adopted && GetActiveSocketCount() == 2);\n'
+                  '        check("peer address correct", adopted && peer.GetAddr() == peer_ip && peer.GetPort() == peer_port);\n'
+                  '        // Test reply construction through a local callback, never a real server.\n'
+                  '        SetProxyConnectReplyCallback(+[](uint32_t src, uint16_t sp, uint32_t dst, uint16_t dp,\n'
+                  '                                         ryu_ldn::bsd::ProtocolType proto) -> bool {\n'
+                  '            return src == local_ip && sp == local_port && dst == peer_ip && dp == peer_port && proto == tcp;\n'
+                  '        });\n'
+                  '        check("synthetic connect reply endpoints", adopted && SendProxyConnectReply(local_ip, local_port, peer.GetAddr(), peer.GetPort(), tcp));\n'
+                  '        SetProxyConnectReplyCallback(nullptr);\n'
+                  '        check("queue drained", !listener->HasPendingConnections());\n'
+                  '        check("adopted duplicate rejected", !RouteConnectRequest(request));\n'
+                  '        auto* child = GetProxySocket(child_fd);\n'
+                  '        if (child) {\n'
+                  '            child->SetNonBlocking(true);\n'
+                  '            const uint8_t payload[] = {1,2,3,4,5,6};\n'
+                  '            check("wrong peer rejected", !RouteIncomingData(peer_ip+1, peer_port, local_ip, local_port, tcp, payload, sizeof(payload)));\n'
+                  '            check("stream routed", RouteIncomingData(peer_ip, peer_port, local_ip, local_port, tcp, payload, sizeof(payload)));\n'
+                  '            check("listener receives no stream bytes", !listener->HasPendingData());\n'
+                  '            uint8_t buf[6]{};\n'
+                  '            s32 first = child->Recv(buf, 2, 0);\n'
+                  '            s32 second = child->Recv(buf+2, 4, 0);\n'
+                  '            check("partial reads preserve bytes", first == 2 && second == 4 && std::memcmp(buf, payload, sizeof(payload)) == 0);\n'
+                  '            check("empty receive EAGAIN", child->Recv(buf, sizeof(buf), 0) == -static_cast<s32>(ryu_ldn::bsd::BsdErrno::Again));\n'
+                  '            check("child closed", CloseProxySocket(child_fd));\n'
+                  '            check("listener retains port", GetAvailablePortCount(tcp) + 1 == free_ports);\n'
+                  '        } else {\n'
+                  '            check("child lookup", false);\n'
+                  '        }\n'
+                  '    }\n'
+                  '    if (listener) check("listener closed", CloseProxySocket(listener_fd));\n'
+                  '    check("all descriptors released", GetActiveSocketCount() == 0);\n'
+                  '    check("port reservation released", GetAvailablePortCount(tcp) == free_ports);\n'
+                  '    Reset(); // clears synthetic IP, queues and callbacks before real services\n'
+                  '    bool ok = passed == total;\n'
+                  '    LOG_INFO("v0.1.14 TCP selftest summary: %u/%u %s (no network, no game descriptors)", passed, total, ok ? "PASS" : "FAIL");\n'
+                  '    return ok;\n'
+                  "}''')\n"
+                  '# Keep live control routing/native Accept unchanged; call the isolated test on boot.\n'
+                  'replace_once(main,\'#include "bsd/bsd_mitm_service.hpp"\',\'#include "bsd/bsd_mitm_service.hpp"\\n#include "bsd/proxy_socket_manager.hpp"\')\n'
+                  'replace_once(main,\'LOG_INFO("Smash LDN v0.1.14 variant: second-session");\',\'\'\'LOG_INFO("Smash LDN v0.1.14 variant: second-session");\n'
+                  '        // Offline diagnostic only. No packets are sent and no native descriptors allocated.\n'
+                  '        if (std::strcmp(ryu_ldn::ipc::g_config.server.host, "127.0.0.1") == 0) {\n'
+                  '            const bool tcp_selftest_ok = mitm::bsd::ProxySocketManager::GetInstance().RunOfflineTcpSelfTest();\n'
+                  '            if (!tcp_selftest_ok) LOG_WARN("v0.1.14 TCP selftest failed; live TCP acceptance remains disabled");\n'
+                  "        }''')\n"
+                  , "v0.1.14_tcp_patch.py", "exec"))
+          if variant == "second-session":
+              exec(compile(
+                  'from pathlib import Path\n'
+                  "pm='sysmodule/source/bsd/proxy_socket_manager.cpp'\n"
+                  "ph='sysmodule/source/bsd/proxy_socket_manager.hpp'\n"
+                  "bs='sysmodule/source/bsd/bsd_mitm_service.cpp'\n"
+                  "lc='sysmodule/source/ldn/ldn_icommunication.cpp'\n"
+                  "replace_once(ph, '    bool RunOfflineTcpSelfTest();', '''    bool RunOfflineTcpSelfTest(s32 diagnostic_child_fd = 1000001);\n"
+                  '    // Shared wire validation for the receive dispatcher and synthetic diagnostics.\n'
+                  '    static bool ValidateTcpControlPacket(ryu_ldn::protocol::PacketId id, const void* data, size_t size);\n'
+                  "    bool RouteTcpConnectPacket(const void* data, size_t size);''')\n"
+                  "replace_once(pm, '''bool ProxySocketManager::RunOfflineTcpSelfTest() {\n"
+                  '    // Called once, before MITM registration. These IDs are internal registry\n'
+                  '    // keys only, never passed to native BSD or returned to a game.\n'
+                  "    constexpr s32 listener_fd = 1000000, child_fd = 1000001;''', '''bool ProxySocketManager::ValidateTcpControlPacket(ryu_ldn::protocol::PacketId id, const void* data, size_t size) {\n"
+                  '    using namespace ryu_ldn::protocol;\n'
+                  '    if (!data) return false;\n'
+                  '    size_t expected = 0;\n'
+                  '    switch (id) {\n'
+                  '        case PacketId::ProxyConnect: expected = sizeof(ProxyConnectRequest); break;\n'
+                  '        case PacketId::ProxyConnectReply: expected = sizeof(ProxyConnectResponse); break;\n'
+                  '        case PacketId::ProxyDisconnect: expected = sizeof(ProxyDisconnectMessage); break;\n'
+                  '        default: return false;\n'
+                  '    }\n'
+                  '    if (size != expected) return false;\n'
+                  '    ProxyInfo info{};\n'
+                  '    std::memcpy(&info, data, sizeof(info));\n'
+                  '    // Incoming requests must identify both endpoints. Reply/disconnect semantics\n'
+                  '    // remain diagnostic only until the outbound connection state is integrated.\n'
+                  '    if (id == PacketId::ProxyConnect) {\n'
+                  '        return info.protocol == ryu_ldn::protocol::ProtocolType::Tcp && info.source_ipv4 != 0 &&\n'
+                  '               info.dest_ipv4 != 0 && info.source_port != 0 && info.dest_port != 0;\n'
+                  '    }\n'
+                  '    return info.protocol == ryu_ldn::protocol::ProtocolType::Tcp ||\n'
+                  '           info.protocol == ryu_ldn::protocol::ProtocolType::Unspecified;\n'
+                  '}\n'
+                  '\n'
+                  'bool ProxySocketManager::RouteTcpConnectPacket(const void* data, size_t size) {\n'
+                  '    if (!ValidateTcpControlPacket(ryu_ldn::protocol::PacketId::ProxyConnect, data, size)) return false;\n'
+                  '    ryu_ldn::protocol::ProxyConnectRequest request{};\n'
+                  '    std::memcpy(&request, data, sizeof(request));\n'
+                  '    return RouteConnectRequest(request);\n'
+                  '}\n'
+                  '\n'
+                  'bool ProxySocketManager::RunOfflineTcpSelfTest(s32 diagnostic_child_fd) {\n'
+                  '    // The boot test uses synthetic keys. The registered-session test borrows a\n'
+                  '    // real native descriptor as the child key; it is never returned to Smash.\n'
+                  '    constexpr s32 listener_fd = 1000000;\n'
+                  '    const s32 child_fd = diagnostic_child_fd;\n'
+                  "    if (child_fd < 0 || child_fd == listener_fd) return false;''')\n"
+                  "replace_once(pm, '''        auto wrong = request;\n"
+                  '        wrong.info.dest_ipv4 = local_ip + 9;\n'
+                  '        check("wrong destination rejected", !RouteConnectRequest(wrong));\n'
+                  '        check("empty accept", !TryAdoptAcceptedSocket(listener_fd, child_fd, nullptr));\n'
+                  '        check("connect request queued", RouteConnectRequest(request));\n'
+                  '        check("duplicate request deduplicated", RouteConnectRequest(request));\'\'\', \'\'\'        auto wrong = request;\n'
+                  '        wrong.info.dest_ipv4 = local_ip + 9;\n'
+                  '        using ryu_ldn::protocol::PacketId;\n'
+                  '        check("wire request valid", ValidateTcpControlPacket(PacketId::ProxyConnect, &request, sizeof(request)));\n'
+                  '        check("truncated request rejected", !RouteTcpConnectPacket(&request, sizeof(request)-1));\n'
+                  '        check("oversized request rejected", !RouteTcpConnectPacket(&request, sizeof(request)+1));\n'
+                  '        check("null request rejected", !RouteTcpConnectPacket(nullptr, sizeof(request)));\n'
+                  '        auto wrong_protocol = request;\n'
+                  '        wrong_protocol.info.protocol = ryu_ldn::protocol::ProtocolType::Udp;\n'
+                  '        check("UDP connect rejected", !RouteTcpConnectPacket(&wrong_protocol, sizeof(wrong_protocol)));\n'
+                  '        ryu_ldn::protocol::ProxyConnectResponse response{};\n'
+                  '        response.info = request.info;\n'
+                  '        check("wire reply valid", ValidateTcpControlPacket(PacketId::ProxyConnectReply, &response, sizeof(response)));\n'
+                  '        ryu_ldn::protocol::ProxyDisconnectMessage disconnect{};\n'
+                  '        disconnect.info = request.info;\n'
+                  '        check("wire disconnect valid", ValidateTcpControlPacket(PacketId::ProxyDisconnect, &disconnect, sizeof(disconnect)));\n'
+                  '        check("short disconnect rejected", !ValidateTcpControlPacket(PacketId::ProxyDisconnect, &disconnect, sizeof(disconnect)-1));\n'
+                  '        check("wrong destination rejected", !RouteTcpConnectPacket(&wrong, sizeof(wrong)));\n'
+                  '        check("empty accept", !TryAdoptAcceptedSocket(listener_fd, child_fd, nullptr));\n'
+                  '        check("connect request queued", RouteTcpConnectPacket(&request, sizeof(request)));\n'
+                  '        check("duplicate request deduplicated", RouteTcpConnectPacket(&request, sizeof(request)));\'\'\')\n'
+                  "replace_once(pm, '''    bool ok = passed == total;\n"
+                  '    LOG_INFO("v0.1.14 TCP selftest summary: %u/%u %s (no network, no game descriptors)", passed, total, ok ? "PASS" : "FAIL");\'\'\', \'\'\'    bool ok = passed == 30 && total == 30;\n'
+                  '    LOG_INFO("v0.1.14 TCP selftest summary: %u/%u %s (%s, no network)", passed, total, ok ? "PASS" : "FAIL",\n'
+                  '             child_fd == 1000001 ? "boot synthetic descriptor" : "reserved native descriptor");\'\'\')\n'
+                  "replace_once(lc, '''            const size_t expected = id == ryu_ldn::protocol::PacketId::ProxyDisconnect ?\n"
+                  '                sizeof(ryu_ldn::protocol::ProxyDisconnectMessage) :\n'
+                  '                sizeof(ryu_ldn::protocol::ProxyConnectRequest);\n'
+                  '            LOG_INFO("v0.1.14 TCP control packet id=%u size=%zu expected=%zu valid=%d (routing disabled)",\n'
+                  "                     static_cast<unsigned>(id), size, expected, size == expected);''', '''            const bool valid = mitm::bsd::ProxySocketManager::ValidateTcpControlPacket(id, data, size);\n"
+                  '            LOG_INFO("v0.1.14 TCP control packet id=%u size=%zu valid=%d (live dispatch disabled)",\n'
+                  "                     static_cast<unsigned>(id), size, valid);''')\n"
+                  'replace_once(bs, \'#include "../config/game_whitelist.hpp"\', \'#include "../config/game_whitelist.hpp"\\n#include "../config/config_ipc_service.hpp"\')\n'
+                  '# Run only for the first successful native IPv4 stream socket in the registered game session.\n'
+                  '# Never put the diagnostic descriptor into the game tracking table or expose it to Smash.\n'
+                  'anchor=\'\'\'        LOG_VERBOSE("BSD Socket tracked fd=%d type=%d proto=%d session=%u", out.fd, type, static_cast<s32>(proto), m_session_id);\n'
+                  '    }\n'
+                  '\n'
+                  "    R_RETURN(rc);'''\n"
+                  'replace_once(bs, anchor, \'\'\'        LOG_VERBOSE("BSD Socket tracked fd=%d type=%d proto=%d session=%u", out.fd, type, static_cast<s32>(proto), m_session_id);\n'
+                  '        bool offline = false, registered = false;\n'
+                  '        {\n'
+                  '            std::scoped_lock lock(ryu_ldn::ipc::g_config_mutex);\n'
+                  '            offline = std::strcmp(ryu_ldn::ipc::g_config.server.host, "127.0.0.1") == 0;\n'
+                  '        }\n'
+                  '        {\n'
+                  '            std::scoped_lock lock(g_native_registration_mutex);\n'
+                  '            auto it = g_native_registration.find(m_forward_service.get());\n'
+                  '            registered = it != g_native_registration.end() && it->second;\n'
+                  '        }\n'
+                  '        auto& manager = ProxySocketManager::GetInstance();\n'
+                  '        if (offline && registered && m_command_count == 1 && domain == 2 && type == 1 &&\n'
+                  '            proto == ryu_ldn::bsd::ProtocolType::Tcp && manager.GetActiveSocketCount() == 0 &&\n'
+                  '            manager.GetLocalIp() == 0) {\n'
+                  "            // Use the already registered game's native BSD session, not the\n"
+                  "            // sysmodule's own BSD service. Reserve an otherwise unused socket.\n"
+                  '            struct { s32 domain; s32 type; s32 protocol; } reserve_in{2, 1, 6};\n'
+                  '            struct { s32 fd; s32 err; } reserve_out{-1, 0};\n'
+                  '            Result reserve_rc = serviceMitmDispatchInOut(m_forward_service.get(), 2, reserve_in, reserve_out);\n'
+                  '            bool collision = reserve_out.fd == out.fd;\n'
+                  '            {\n'
+                  '                std::scoped_lock lock(g_socket_info_mutex);\n'
+                  '                collision = collision || g_socket_info.find(reserve_out.fd) != g_socket_info.end();\n'
+                  '            }\n'
+                  '            bool reserved = R_SUCCEEDED(reserve_rc) && reserve_out.err == 0 &&\n'
+                  '                reserve_out.fd >= 0 && !collision && !manager.IsProxySocket(reserve_out.fd);\n'
+                  '            LOG_INFO("v0.1.14 native descriptor reserve: game_fd=%d test_fd=%d rc=0x%x errno=%d %s",\n'
+                  '                out.fd, reserve_out.fd, reserve_rc.GetValue(), reserve_out.err, reserved ? "PASS" : "FAIL");\n'
+                  '            if (reserved) {\n'
+                  '                bool proxy_ok = manager.RunOfflineTcpSelfTest(reserve_out.fd);\n'
+                  '                struct { s32 ret; s32 err; } close_out{-1, 0};\n'
+                  '                Result close_rc = serviceMitmDispatchInOut(m_forward_service.get(), 26, reserve_out.fd, close_out);\n'
+                  '                bool closed = R_SUCCEEDED(close_rc) && close_out.ret == 0 && close_out.err == 0;\n'
+                  '                LOG_INFO("v0.1.14 native descriptor close: fd=%d rc=0x%x ret=%d errno=%d %s",\n'
+                  '                    reserve_out.fd, close_rc.GetValue(), close_out.ret, close_out.err, closed ? "PASS" : "FAIL");\n'
+                  '                LOG_INFO("v0.1.14 native descriptor diagnostic: %s (not exposed to game)",\n'
+                  '                    proxy_ok && closed ? "PASS" : "FAIL");\n'
+                  '            } else {\n'
+                  '                LOG_WARN("v0.1.14 native descriptor diagnostic: FAIL (reservation not verified; no close attempted)");\n'
+                  '            }\n'
+                  '        }\n'
+                  '    }\n'
+                  "    // Preserve original game's response after the extra diagnostic IPC calls.\n"
+                  '    out_errno.SetValue(out.errno_val);\n'
+                  '    out_fd.SetValue(out.fd);\n'
+                  "    R_RETURN(rc);''')\n"
+                  , "v0.1.14_descriptor_patch.py", "exec"))
+          if variant == "second-session":
+              exec(compile(
+                  'from pathlib import Path\n'
+                  "bs='sysmodule/source/bsd/bsd_mitm_service.cpp'\n"
+                  "bh='sysmodule/source/bsd/bsd_mitm_service.hpp'\n"
+                  "bi='sysmodule/source/bsd/interfaces/ibsd_mitm_service.hpp'\n"
+                  "bt='sysmodule/source/bsd/bsd_types.hpp'\n"
+                  "ps='sysmodule/source/bsd/proxy_socket.cpp'\n"
+                  "ph='sysmodule/source/bsd/proxy_socket.hpp'\n"
+                  "pm='sysmodule/source/bsd/proxy_socket_manager.cpp'\n"
+                  '# Keep all live virtual accept/handshake paths disabled in this diagnostic.\n'
+                  '# Use a single tested native reply layout for stream I/O.\n'
+                  "replace_once(bt, '// BSD IPC Command IDs', '''// BSD IPC Command IDs'''+ '') if False else None\n"
+                  "replace_once(bt, 'enum class BsdCommand : uint32_t {', '''// BSD return words are signed return value, then errno.\n"
+                  'struct BsdIoReply {\n'
+                  '    int32_t ret;\n'
+                  '    int32_t err;\n'
+                  '};\n'
+                  'static_assert(sizeof(BsdIoReply) == 8, "BSD reply must be two words");\n'
+                  'constexpr BsdIoReply EncodeIoReply(int32_t result) {\n'
+                  '    return result >= 0 ? BsdIoReply{result, 0} :\n'
+                  '        BsdIoReply{-1, result == INT32_MIN ? static_cast<int32_t>(BsdErrno::Io) : -result};\n'
+                  '}\n'
+                  '\n'
+                  "enum class BsdCommand : uint32_t {''')\n"
+                  "for name in ('Send','Recv','Read','Write','SendTo'):\n"
+                  "    edit_interface(name, 'ams::sf::Out<s32> out_errno, ams::sf::Out<s32> out_size', 'ams::sf::Out<s32> out_size, ams::sf::Out<s32> out_errno')\n"
+                  "    edit_interface(name, '(out_errno, out_size,', '(out_size, out_errno,')\n"
+                  "    edit_header(name, 'sf::Out<s32> out_errno, sf::Out<s32> out_size', 'sf::Out<s32> out_size, sf::Out<s32> out_errno')\n"
+                  '    def io_method(t):\n'
+                  "        t=t.replace('sf::Out<s32> out_errno, sf::Out<s32> out_size','sf::Out<s32> out_size, sf::Out<s32> out_errno')\n"
+                  '        import re\n'
+                  "        pattern=r'            if \\(result < 0\\) \\{\\n(?:                //[^\\n]*\\n)?                out_errno.SetValue\\(-result\\);\\n                out_size.SetValue\\(0\\);\\n            \\} else \\{\\n                out_errno.SetValue\\(0\\);\\n                out_size.SetValue\\(result\\);\\n            \\}'\n"
+                  "        t,n=re.subn(pattern,'''            const auto reply = ryu_ldn::bsd::EncodeIoReply(result);\n"
+                  '            out_size.SetValue(reply.ret);\n'
+                  "            out_errno.SetValue(reply.err);''',t)\n"
+                  '        assert n==1\n'
+                  "        t=t.replace('    struct {\\n        s32 errno_val;\\n        s32 size;\\n    } out = {};','    ryu_ldn::bsd::BsdIoReply out{-1, 0};')\n"
+                  "        t=t.replace('out_errno.SetValue(out.errno_val);\\n    out_size.SetValue(out.size);','out_size.SetValue(out.ret);\\n    out_errno.SetValue(out.err);')\n"
+                  "        t=t.replace('out_size.SetValue(0);\\n        R_SUCCEED();','out_size.SetValue(-1);\\n        R_SUCCEED();')\n"
+                  '        # If a marked proxy disappeared, do not send virtual payload to native socket.\n'
+                  "        if name != 'SendTo':\n"
+                  "            marker='    }\\n\\n    // Not a proxy socket - forward to real service'\n"
+                  '            assert marker in t\n'
+                  "            t=t.replace(marker,'''        out_size.SetValue(-1);\n"
+                  '        out_errno.SetValue(static_cast<s32>(ryu_ldn::bsd::BsdErrno::NotConn));\n'
+                  '        R_SUCCEED();\n'
+                  '    }\n'
+                  '\n'
+                  "    // Not a proxy socket - forward to real service''')\n"
+                  '        return t\n'
+                  '    edit_method(bs,name,io_method)\n'
+                  '# Select in the old interface has a buffer for timeout, but libnx sends timeout inline.\n'
+                  '# Let Atmosphere forward the entire original request instead of decoding it incorrectly.\n'
+                  "t=Path(bi).read_text(); a=t.index('    /* Cmd 5: Select'); b=t.index('    /* Cmd 6: Poll',a)\n"
+                  "replace_once(bi,t[a:b], '    /* Cmd 5: Select - native forwarding until virtual select is implemented */ \\\\\\n')\n"
+                  '# Native polling only: shadow listeners are not game-facing virtual descriptors yet.\n'
+                  "edit_interface('Poll','ams::sf::Out<s32> out_errno, ams::sf::Out<s32> out_count','ams::sf::Out<s32> out_count, ams::sf::Out<s32> out_errno')\n"
+                  "edit_interface('Poll','(out_errno, out_count,','(out_count, out_errno,')\n"
+                  "edit_header('Poll','sf::Out<s32> out_errno, sf::Out<s32> out_count','sf::Out<s32> out_count, sf::Out<s32> out_errno')\n"
+                  'def poll_method(t):\n'
+                  "    t=t[:t.index('    m_command_count++;')].replace('sf::Out<s32> out_errno, sf::Out<s32> out_count','sf::Out<s32> out_count, sf::Out<s32> out_errno')\n"
+                  "    return t+'''    m_command_count++;\n"
+                  '    // No game-facing virtual descriptors are enabled by v0.1.14. Native poll\n'
+                  '    // must see the real descriptors, not the shadow proxy listener readiness.\n'
+                  '    if (nfds < 0 || static_cast<size_t>(nfds) > fds_in.GetSize()/sizeof(ryu_ldn::bsd::PollFd) ||\n'
+                  '        static_cast<size_t>(nfds) > fds_out.GetSize()/sizeof(ryu_ldn::bsd::PollFd)) {\n'
+                  '        out_count.SetValue(-1);\n'
+                  '        out_errno.SetValue(static_cast<s32>(ryu_ldn::bsd::BsdErrno::Inval));\n'
+                  '        R_SUCCEED();\n'
+                  '    }\n'
+                  '    struct { s32 nfds; s32 timeout; } in{nfds, timeout};\n'
+                  '    ryu_ldn::bsd::BsdIoReply out{-1, 0};\n'
+                  '    Result rc = serviceMitmDispatchInOut(m_forward_service.get(), 6, in, out,\n'
+                  '        .buffer_attrs = { SfBufferAttr_In | SfBufferAttr_HipcAutoSelect,\n'
+                  '                          SfBufferAttr_Out | SfBufferAttr_HipcAutoSelect },\n'
+                  '        .buffers = { { fds_in.GetPointer(), fds_in.GetSize() },\n'
+                  '                     { fds_out.GetPointer(), fds_out.GetSize() } });\n'
+                  '    if (R_FAILED(rc)) R_RETURN(rc);\n'
+                  '    out_count.SetValue(out.ret);\n'
+                  '    out_errno.SetValue(out.err);\n'
+                  '    R_SUCCEED();\n'
+                  "}'''\n"
+                  "edit_method(bs,'Poll',poll_method)\n"
+                  '# A readiness candidate for future virtual poll integration. Isolated tests only;\n'
+                  '# writable means connected/not write-shut, not a guarantee of relay capacity.\n'
+                  "replace_once(ph, '    bool HasPendingData() const;', '''    bool HasPendingData() const;\n"
+                  '\n'
+                  '    // Diagnostic only: not a live readiness/flow-control implementation.\n'
+                  "    int16_t GetTcpDiagnosticPollEvents(int16_t requested) const;''')\n"
+                  "replace_once(ps,'bool ProxySocket::HasPendingData() const {','''int16_t ProxySocket::GetTcpDiagnosticPollEvents(int16_t requested) const {\n"
+                  '    std::scoped_lock lock(m_queue_mutex);\n'
+                  '    using ryu_ldn::bsd::PollEvents;\n'
+                  '    constexpr int16_t rd = static_cast<int16_t>(PollEvents::In);\n'
+                  '    constexpr int16_t wr = static_cast<int16_t>(PollEvents::Out);\n'
+                  '    if (m_protocol != ryu_ldn::bsd::ProtocolType::Tcp) return 0;\n'
+                  '    if (m_state == ProxySocketState::Closed) return static_cast<int16_t>(PollEvents::Hup);\n'
+                  '    if (m_state == ProxySocketState::Listening)\n'
+                  '        return (requested & rd) && !m_accept_queue.empty() ? rd : 0;\n'
+                  '    if (m_state != ProxySocketState::Connected) return 0;\n'
+                  '    int16_t events = 0;\n'
+                  '    if ((requested & rd) && (m_rx_count > 0 || m_shutdown_read)) events |= rd;\n'
+                  '    if ((requested & wr) && !m_shutdown_write) events |= wr;\n'
+                  '    return events;\n'
+                  '}\n'
+                  '\n'
+                  "bool ProxySocket::HasPendingData() const {''')\n"
+                  '# Exercise the real proxy classes and reply encoder in the existing isolated selftest.\n'
+                  'replace_once(pm,\'    bool setup = check("listener setup", reserved && listening);\',\'\'\'    bool setup = check("listener setup", reserved && listening);\n'
+                  '    using ryu_ldn::bsd::PollEvents;\n'
+                  '    constexpr int16_t rd = static_cast<int16_t>(PollEvents::In);\n'
+                  '    constexpr int16_t wr = static_cast<int16_t>(PollEvents::Out);\n'
+                  '    constexpr int16_t rw = rd | wr;\n'
+                  '    const auto eof = ryu_ldn::bsd::EncodeIoReply(0);\n'
+                  '    check("BSD EOF reply words", eof.ret == 0 && eof.err == 0);\'\'\')\n'
+                  "replace_once(pm,'    if (setup) {\\n        ryu_ldn::protocol::ProxyConnectRequest request{};','''    if (setup) {\n"
+                  '        check("idle listener not readable or writable", listener->GetTcpDiagnosticPollEvents(rw) == 0);\n'
+                  "        ryu_ldn::protocol::ProxyConnectRequest request{};''')\n"
+                  'replace_once(pm,\'        check("connect request queued", RouteTcpConnectPacket(&request, sizeof(request)));\',\'\'\'        check("connect request queued", RouteTcpConnectPacket(&request, sizeof(request)));\n'
+                  '        check("listener readable with queued connection", listener->GetTcpDiagnosticPollEvents(rw) == rd);\'\'\')\n'
+                  'replace_once(pm,\'        check("queue drained", !listener->HasPendingConnections());\',\'\'\'        check("queue drained", !listener->HasPendingConnections());\n'
+                  '        check("listener no longer readable", listener->GetTcpDiagnosticPollEvents(rw) == 0);\'\'\')\n'
+                  "replace_once(pm,'            child->SetNonBlocking(true);\\n            const uint8_t payload[]','''            child->SetNonBlocking(true);\n"
+                  '            check("empty connected socket writable only", child->GetTcpDiagnosticPollEvents(rw) == wr);\n'
+                  "            const uint8_t payload[]''')\n"
+                  'replace_once(pm,\'            check("listener receives no stream bytes", !listener->HasPendingData());\',\'\'\'            check("listener receives no stream bytes", !listener->HasPendingData());\n'
+                  '            check("connected socket readable with stream bytes", child->GetTcpDiagnosticPollEvents(rw) == rw);\n'
+                  '            check("readiness respects requested mask", child->GetTcpDiagnosticPollEvents(rd) == rd && child->GetTcpDiagnosticPollEvents(0) == 0);\'\'\')\n'
+                  "replace_once(pm,'            s32 first = child->Recv(buf, 2, 0);\\n            s32 second = child->Recv(buf+2, 4, 0);','''            s32 first = child->Recv(buf, 2, 0);\n"
+                  '            const auto first_reply = ryu_ldn::bsd::EncodeIoReply(first);\n'
+                  '            check("BSD partial receive reply words", first_reply.ret == 2 && first_reply.err == 0);\n'
+                  '            check("partial stream remains readable", child->GetTcpDiagnosticPollEvents(rd) == rd);\n'
+                  "            s32 second = child->Recv(buf+2, 4, 0);''')\n"
+                  'replace_once(pm,\'            check("empty receive EAGAIN", child->Recv(buf, sizeof(buf), 0) == -static_cast<s32>(ryu_ldn::bsd::BsdErrno::Again));\',\'\'\'            const s32 empty = child->Recv(buf, sizeof(buf), 0);\n'
+                  '            check("empty receive EAGAIN", empty == -static_cast<s32>(ryu_ldn::bsd::BsdErrno::Again));\n'
+                  '            const auto empty_reply = ryu_ldn::bsd::EncodeIoReply(empty);\n'
+                  '            check("BSD EAGAIN reply words", empty_reply.ret == -1 && empty_reply.err == static_cast<s32>(ryu_ldn::bsd::BsdErrno::Again));\n'
+                  '            check("drained stream not readable", child->GetTcpDiagnosticPollEvents(rw) == wr);\'\'\')\n'
+                  "replace_once(pm,'bool ok = passed == 30 && total == 30;', 'bool ok = passed == 41 && total == 41;')\n"
+                  '# Exercise actual native command 6 on the reserved descriptor. Never return it to Smash.\n'
+                  "replace_once(bs,'                bool proxy_ok = manager.RunOfflineTcpSelfTest(reserve_out.fd);','''                bool proxy_ok = manager.RunOfflineTcpSelfTest(reserve_out.fd);\n"
+                  '                constexpr int16_t wr = static_cast<int16_t>(ryu_ldn::bsd::PollEvents::Out);\n'
+                  '                constexpr int16_t invalid = static_cast<int16_t>(ryu_ldn::bsd::PollEvents::Nval);\n'
+                  '                ryu_ldn::bsd::PollFd poll_in[2]{{reserve_out.fd, wr, 0}, {-1, wr, 0}};\n'
+                  '                ryu_ldn::bsd::PollFd poll_out[2]{};\n'
+                  '                struct { s32 nfds; s32 timeout; } poll_args{2, 0};\n'
+                  '                ryu_ldn::bsd::BsdIoReply poll_reply{-1, 0};\n'
+                  '                Result poll_rc = serviceMitmDispatchInOut(m_forward_service.get(), 6, poll_args, poll_reply,\n'
+                  '                    .buffer_attrs = { SfBufferAttr_In | SfBufferAttr_HipcAutoSelect,\n'
+                  '                                      SfBufferAttr_Out | SfBufferAttr_HipcAutoSelect },\n'
+                  '                    .buffers = { { poll_in, sizeof(poll_in) }, { poll_out, sizeof(poll_out) } });\n'
+                  '                bool poll_ok = R_SUCCEEDED(poll_rc) && poll_reply.ret >= 0 && poll_reply.err == 0 &&\n'
+                  '                    poll_out[0].fd == reserve_out.fd && poll_out[1].fd == -1 &&\n'
+                  '                    !(poll_out[0].revents & invalid) && poll_out[1].revents == 0 &&\n'
+                  '                    poll_reply.ret == (poll_out[0].revents != 0 ? 1 : 0);\n'
+                  '                LOG_INFO("v0.1.14 native poll diagnostic: fd=%d rc=0x%x ret=%d errno=%d revents=0x%x ignored=0x%x %s",\n'
+                  '                    reserve_out.fd, poll_rc.GetValue(), poll_reply.ret, poll_reply.err,\n'
+                  '                    static_cast<unsigned>(static_cast<uint16_t>(poll_out[0].revents)),\n'
+                  '                    static_cast<unsigned>(static_cast<uint16_t>(poll_out[1].revents)), poll_ok ? "PASS" : "FAIL");\n'
+                  "                proxy_ok = proxy_ok && poll_ok;''')\n"
+                  , "v0.1.14_io_patch.py", "exec"))
+          if variant == "second-session":
+              exec(compile('from pathlib import Path\nimport os\nbs=\'sysmodule/source/bsd/bsd_mitm_service.cpp\'\nbt=\'sysmodule/source/bsd/bsd_types.hpp\'\npm=\'sysmodule/source/bsd/proxy_socket_manager.cpp\'\nph=\'sysmodule/source/bsd/proxy_socket_manager.hpp\'\n\ndef replace_once(path,old,new):\n    p=Path(path); t=p.read_text(); assert t.count(old)==1,(path,old[:100],t.count(old)); p.write_text(t.replace(old,new,1))\n\nreplace_once(bt,\'enum class BsdCommand : uint32_t {\',\'\'\'// Accept command 12 returns descriptor, errno, and peer address length.\nstruct BsdAcceptReply {\n    int32_t new_fd;\n    int32_t errno_val;\n    uint32_t addrlen;\n};\nstatic_assert(sizeof(BsdAcceptReply) == 12, "BSD accept reply must be three words");\ninline BsdAcceptReply EncodeAcceptReply(int32_t fd, const SockAddrIn& peer,\n                                       void* address, size_t capacity) {\n    if (fd < 0) return {-1, static_cast<int32_t>(BsdErrno::Again), 0};\n    if (capacity && !address) return {-1, static_cast<int32_t>(BsdErrno::Fault), 0};\n    const size_t count = capacity < sizeof(peer) ? capacity : sizeof(peer);\n    if (count) std::memcpy(address, &peer, count);\n    return {fd, 0, static_cast<uint32_t>(sizeof(peer))};\n}\n\nenum class BsdCommand : uint32_t {\'\'\')\nreplace_once(ph,\'    bool RunOfflineTcpSelfTest(s32 diagnostic_child_fd = 1000001);\',\'\'\'    // Optional service-level adoption callback. Only the isolated diagnostic uses it.\n    using OfflineAcceptCallback = bool (*)(void*, s32, s32, ryu_ldn::bsd::SockAddrIn*);\n    bool RunOfflineTcpSelfTest(s32 diagnostic_child_fd = 1000001,\n                               OfflineAcceptCallback adopt = nullptr, void* context = nullptr);\'\'\')\nreplace_once(pm,\'bool ProxySocketManager::RunOfflineTcpSelfTest(s32 diagnostic_child_fd) {\',\'\'\'bool ProxySocketManager::RunOfflineTcpSelfTest(s32 diagnostic_child_fd,\n                                                OfflineAcceptCallback adopt, void* context) {\'\'\')\nreplace_once(pm,\'        bool adopted = TryAdoptAcceptedSocket(listener_fd, child_fd, &peer);\',\'\'\'        bool adopted = adopt ? adopt(context, listener_fd, child_fd, &peer) :\n                               TryAdoptAcceptedSocket(listener_fd, child_fd, &peer);\'\'\')\nreplace_once(pm,\'        check("peer address correct", adopted && peer.GetAddr() == peer_ip && peer.GetPort() == peer_port);\',\'\'\'        check("peer address correct", adopted && peer.GetAddr() == peer_ip && peer.GetPort() == peer_port);\n        uint8_t address[sizeof(peer) + 2]{};\n        address[0] = 0xA5; address[sizeof(peer) + 1] = 0x5A;\n        const auto reply = ryu_ldn::bsd::EncodeAcceptReply(adopted ? child_fd : -1, peer, address + 1, sizeof(peer));\n        check("BSD accept reply words", reply.new_fd == child_fd && reply.errno_val == 0 && reply.addrlen == sizeof(peer));\n        check("BSD accept peer wire bytes", std::memcmp(address + 1, &peer, sizeof(peer)) == 0 &&\n              address[0] == 0xA5 && address[sizeof(peer) + 1] == 0x5A);\n        uint8_t short_address[6]{0xA5,0,0,0,0,0x5A};\n        const auto short_reply = ryu_ldn::bsd::EncodeAcceptReply(child_fd, peer, short_address + 1, 4);\n        check("BSD accept truncated address bounded", short_reply.addrlen == sizeof(peer) &&\n              short_address[0] == 0xA5 && short_address[5] == 0x5A && std::memcmp(short_address + 1, &peer, 4) == 0);\n        const auto zero_reply = ryu_ldn::bsd::EncodeAcceptReply(child_fd, peer, nullptr, 0);\n        check("BSD accept zero capacity", zero_reply.new_fd == child_fd && zero_reply.errno_val == 0);\n        const auto bad_reply = ryu_ldn::bsd::EncodeAcceptReply(child_fd, peer, nullptr, 1);\n        check("BSD accept null address rejected", bad_reply.new_fd == -1 && bad_reply.errno_val == static_cast<s32>(ryu_ldn::bsd::BsdErrno::Fault));\n        const auto empty_reply = ryu_ldn::bsd::EncodeAcceptReply(-1, peer, nullptr, 0);\n        check("BSD empty accept reply words", empty_reply.new_fd == -1 && empty_reply.errno_val == static_cast<s32>(ryu_ldn::bsd::BsdErrno::Again) && empty_reply.addrlen == 0);\'\'\')\nreplace_once(pm,\'            const uint8_t payload[] = {1,2,3,4,5,6};\',\'\'\'            const uint8_t payload[] = {1,2,3,4,5,6};\n            SetSendCallback(+[](uint32_t src, uint16_t sp, uint32_t dst, uint16_t dp,\n                                ryu_ldn::bsd::ProtocolType proto, const void* data, size_t len) -> bool {\n                const uint8_t expected[]{1,2,3,4,5,6};\n                return src == local_ip && sp == local_port && dst == peer_ip && dp == peer_port && proto == tcp &&\n                       data && len == sizeof(expected) && std::memcmp(data, expected, len) == 0;\n            });\n            const auto sent = ryu_ldn::bsd::EncodeIoReply(child->Send(payload, sizeof(payload), 0));\n            check("accepted socket outbound stream endpoints", sent.ret == static_cast<s32>(sizeof(payload)) && sent.err == 0);\n            SetSendCallback(nullptr);\n            const auto failed_send = ryu_ldn::bsd::EncodeIoReply(child->Send(payload, sizeof(payload), 0));\n            check("accepted socket send failure reply", failed_send.ret == -1 && failed_send.err == static_cast<s32>(ryu_ldn::bsd::BsdErrno::NetUnreach));\'\'\')\nreplace_once(pm,\'bool ok = passed == 41 && total == 41;\', \'bool ok = passed == 49 && total == 49;\')\nreplace_once(bs,\'static os::Mutex g_socket_info_mutex{false};\',\'\'\'static os::Mutex g_socket_info_mutex{false};\n\n// Shared candidate for accepting a virtual connection into an already reserved\n// native descriptor. No real peer is enabled in this revision. Caller owns\n// native reservation/close and serializes the isolated diagnostic.\nstatic bool AdoptTrackedVirtualAccept(u32 session, s32 listener, s32 child,\n                                      ryu_ldn::bsd::SockAddrIn* peer) {\n    if (child < 0 || child == listener || !peer) return false;\n    {\n        std::scoped_lock lock(g_socket_info_mutex);\n        const auto it = g_socket_info.find(listener);\n        if (it == g_socket_info.end() || it->second.session_id != session ||\n            !it->second.is_proxy || it->second.type != ryu_ldn::bsd::SocketType::Stream ||\n            it->second.protocol != ryu_ldn::bsd::ProtocolType::Tcp ||\n            g_socket_info.find(child) != g_socket_info.end()) return false;\n    }\n    auto& manager = ProxySocketManager::GetInstance();\n    if (!manager.TryAdoptAcceptedSocket(listener, child, peer)) return false;\n    bool inserted;\n    {\n        std::scoped_lock lock(g_socket_info_mutex);\n        inserted = g_socket_info.emplace(child, SocketInfo{\n            .type = ryu_ldn::bsd::SocketType::Stream,\n            .protocol = ryu_ldn::bsd::ProtocolType::Tcp,\n            .is_proxy = true, .broadcast = false, .session_id = session}).second;\n    }\n    if (!inserted) manager.CloseProxySocket(child);\n    return inserted;\n}\n\nstruct OfflineAcceptContext {\n    u32 session;\n    bool verified = false;\n};\n\nstatic bool RunTrackedAccept(void* opaque, s32 listener, s32 child,\n                             ryu_ldn::bsd::SockAddrIn* peer) {\n    auto& ctx = *static_cast<OfflineAcceptContext*>(opaque);\n    {\n        std::scoped_lock lock(g_socket_info_mutex);\n        if (!g_socket_info.emplace(listener, SocketInfo{\n            .type = ryu_ldn::bsd::SocketType::Stream,\n            .protocol = ryu_ldn::bsd::ProtocolType::Tcp,\n            .is_proxy = true, .broadcast = false, .session_id = ctx.session}).second) return false;\n    }\n    const bool wrong_owner = !AdoptTrackedVirtualAccept(ctx.session ^ 1u, listener, child, peer);\n    const bool collision = !AdoptTrackedVirtualAccept(ctx.session, listener, listener, peer);\n    const bool adopted = AdoptTrackedVirtualAccept(ctx.session, listener, child, peer);\n    bool tracked = false;\n    {\n        std::scoped_lock lock(g_socket_info_mutex);\n        const auto it = g_socket_info.find(child);\n        tracked = it != g_socket_info.end() && it->second.session_id == ctx.session && it->second.is_proxy &&\n                  it->second.protocol == ryu_ldn::bsd::ProtocolType::Tcp;\n        g_socket_info.erase(listener); // synthetic listener only\n    }\n    ctx.verified = wrong_owner && collision && adopted && tracked;\n    LOG_INFO("v0.1.14 tracked virtual accept: owner=%u child=%d wrong_owner=%d collision=%d adopted=%d tracked=%d %s",\n             ctx.session, child, wrong_owner, collision, adopted, tracked, ctx.verified ? "PASS" : "FAIL");\n    return adopted;\n}\'\'\')\nreplace_once(bs,\'                bool proxy_ok = manager.RunOfflineTcpSelfTest(reserve_out.fd);\',\'\'\'                OfflineAcceptContext accept_ctx{m_session_id};\n                bool proxy_ok = manager.RunOfflineTcpSelfTest(reserve_out.fd, RunTrackedAccept, &accept_ctx);\n                bool tracking_removed = false, game_preserved = false;\n                {\n                    std::scoped_lock lock(g_socket_info_mutex);\n                    auto it = g_socket_info.find(reserve_out.fd);\n                    if (it != g_socket_info.end() && it->second.session_id == m_session_id && it->second.is_proxy) {\n                        g_socket_info.erase(it);\n                        tracking_removed = true;\n                    }\n                    const auto game = g_socket_info.find(out.fd);\n                    game_preserved = game != g_socket_info.end() && game->second.session_id == m_session_id && !game->second.is_proxy;\n                }\n                const bool tracking_ok = accept_ctx.verified && tracking_removed && game_preserved &&\n                                         !manager.IsProxySocket(reserve_out.fd);\n                LOG_INFO("v0.1.14 tracked virtual accept cleanup: removed=%d game_preserved=%d %s",\n                         tracking_removed, game_preserved, tracking_ok ? "PASS" : "FAIL");\n                proxy_ok = proxy_ok && tracking_ok;\'\'\')\n# Use the identical declared wire layout for the actual native handler, but keep native forwarding.\nreplace_once(bs,\'\'\'    struct {\n        s32 new_fd;\n        s32 errno_val;\n        u32 addrlen;\n    } out = {};\n\n    Result rc = serviceMitmDispatchInOut(\n        m_forward_service.get(), 12, fd, out,\'\'\',\'\'\'    ryu_ldn::bsd::BsdAcceptReply out{};\n\n    Result rc = serviceMitmDispatchInOut(\n        m_forward_service.get(), 12, fd, out,\'\'\')\n', "v0.1.14_accept_patch.py", "exec"))
+          Path('config/ryu_ldn_nx/gamelist.txt').write_text('0x01006A800016E000\n')
+          PY
+          printf 'Variant: %s\n' "$VARIANT"
+          git diff --stat
+          git diff --check
+          git -C sysmodule/Atmosphere-libs diff --check
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          git diff > "$GITHUB_WORKSPACE/artifacts/source.patch"
+          git -C sysmodule/Atmosphere-libs diff > "$GITHUB_WORKSPACE/artifacts/atmosphere-ipc.patch"
+          { git rev-parse HEAD; git submodule status --recursive; } > "$GITHUB_WORKSPACE/artifacts/source-revisions.txt"
+
+      - name: Fetch pinned libnx source
+        run: |
+          set -euo pipefail
+          export DEVKITPRO=/opt/devkitpro
+          export DEVKITARM=$DEVKITPRO/devkitARM
+          export DEVKITA64=$DEVKITPRO/devkitA64
+          export PATH=$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH
+          echo "SMASH-LDN v0.1.14: fetching libnx"
+          LIBNX_REV=b156b4774fb2df7b93402169509266da7547fc4c
+          git init /tmp/smash-libnx
+          git -C /tmp/smash-libnx remote add origin https://github.com/switchbrew/libnx.git
+          git -C /tmp/smash-libnx fetch --depth 1 origin "$LIBNX_REV"
+          git -C /tmp/smash-libnx checkout --detach FETCH_HEAD
+          git -C /tmp/smash-libnx submodule update --init --recursive
+          test "$(git -C /tmp/smash-libnx rev-parse HEAD)" = "$LIBNX_REV"
+          echo "libnx source checkout complete"
+          printf 'libnx %s\n' "$LIBNX_REV" >> "$GITHUB_WORKSPACE/artifacts/source-revisions.txt"
+
+      - name: Compile and install pinned libnx
+        run: |
+          set -euo pipefail
+          export DEVKITPRO=/opt/devkitpro
+          export DEVKITARM=$DEVKITPRO/devkitARM
+          export DEVKITA64=$DEVKITPRO/devkitA64
+          export PATH=$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH
+          echo "SMASH-LDN v0.1.14: compiling libnx"
+          make -C /tmp/smash-libnx -j4
+          if [ "$(id -u)" = 0 ]; then
+            make -C /tmp/smash-libnx install
+          else
+            sudo --preserve-env=DEVKITPRO,DEVKITARM,DEVKITA64,PATH make -C /tmp/smash-libnx install
+          fi
+          cmp /tmp/smash-libnx/nx/include/switch/services/fs.h "$DEVKITPRO/libnx/include/switch/services/fs.h"
+          cmp /tmp/smash-libnx/nx/lib/libnx.a "$DEVKITPRO/libnx/lib/libnx.a"
+          FS_HEADER="$DEVKITPRO/libnx/include/switch/services/fs.h"
+          grep -F 'FsStorageForBatchRead;' "$FS_HEADER"
+          aarch64-none-elf-nm --defined-only "$DEVKITPRO/libnx/lib/libnx.a" > /tmp/smash-libnx-symbols.txt
+          for suffix in Close Read Write Flush SetSize GetSize; do
+            grep -F "fsStorageForBatchRead${suffix}(" "$FS_HEADER"
+            grep -E "[[:space:]]T[[:space:]]fsStorageForBatchRead${suffix}$" /tmp/smash-libnx-symbols.txt
+          done
+          sha256sum "$DEVKITPRO/libnx/lib/libnx.a" > "$GITHUB_WORKSPACE/artifacts/libnx-sha256.txt"
+
+      - name: Build pinned Atmosphere libraries, sysmodule and overlay
+        run: |
+          set -euo pipefail
+          export DEVKITPRO=/opt/devkitpro
+          export DEVKITARM=$DEVKITPRO/devkitARM
+          export DEVKITA64=$DEVKITPRO/devkitA64
+          export PATH=$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH
+          cd /tmp/smash-ldn
+          aarch64-none-elf-g++ --version
+          echo "SMASH-LDN v0.1.14: compiling Atmosphere libraries"
+          make -C sysmodule/Atmosphere-libs/libstratosphere -j4 nx_release
+          echo "SMASH-LDN v0.1.14: compiling sysmodule"
+          make -C sysmodule -j4 all
+          echo "SMASH-LDN v0.1.14: compiling overlay"
+          make -C overlay -j4 all
+          make -C sysmodule dist
+          test -s ryu_ldn_nx-release.zip
+          unzip -t ryu_ldn_nx-release.zip
+          test -s output/atmosphere/contents/4200000000000010/exefs.nsp
+          test -s output/switch/.overlays/ryu_ldn_nx_overlay.ovl
+          cp ryu_ldn_nx-release.zip "$GITHUB_WORKSPACE/artifacts/"
+          cp sysmodule/ryu_ldn_nx.elf "$GITHUB_WORKSPACE/artifacts/"
+          cd "$GITHUB_WORKSPACE/artifacts"
+          sha256sum ryu_ldn_nx-release.zip > SHA256SUMS.txt
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: smash-ldn-v0.1.14-${{ matrix.variant }}
+          path: artifacts/
+          if-no-files-found: error
+
+      - name: Collect diagnostic status
+        if: ${{ always() }}
+        env:
+          VARIANT: ${{ matrix.variant }}
+          BUILD_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/diagnostics"
+          printf 'Workflow: Smash LDN v0.1.14\nVariant: %s\nStatus: %s\n' "$VARIANT" "$BUILD_STATUS" > "$GITHUB_WORKSPACE/diagnostics/status.txt"
+          for f in source-revisions.txt source.patch atmosphere-ipc.patch libnx-sha256.txt; do
+            if [ -f "$GITHUB_WORKSPACE/artifacts/$f" ]; then
+              cp "$GITHUB_WORKSPACE/artifacts/$f" "$GITHUB_WORKSPACE/diagnostics/"
+            fi
+          done
+          cat "$GITHUB_WORKSPACE/diagnostics/status.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload diagnostic status
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: smash-ldn-v0.1.14-diagnostics-${{ matrix.variant }}
+          path: diagnostics/
+          if-no-files-found: error
